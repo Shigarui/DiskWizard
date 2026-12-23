@@ -177,11 +177,15 @@ class DiskMapCanvas(tk.Canvas):
     def _draw_disk(self, disk: DiskInfo, y: int, canvas_w: int) -> int:
         lx = 10
         label_text = f"Disk {disk.number}"
+        disk_sel = self._selected == (disk.number, -1)
+        self._hit_map.append((lx, y, lx + self.LABEL_WIDTH - 5, y + self.DISK_HEIGHT, disk.number, -1))
         style_text = disk.partition_style
         size_text = format_size(disk.size)
 
         self.create_rectangle(lx, y, lx + self.LABEL_WIDTH - 5, y + self.DISK_HEIGHT,
-                              fill=COLORS["bg_card"], outline=COLORS["border_glow"], width=1)
+                              fill=COLORS["bg_card"],
+                              outline=COLORS["selected"] if disk_sel else COLORS["border_glow"],
+                              width=2 if disk_sel else 1)
         self.create_text(lx + 10, y + 12, text=label_text, anchor="w",
                          font=("Consolas", 10, "bold"), fill=COLORS["neon_blue"])
         self.create_text(lx + 10, y + 30, text=style_text, anchor="w",
@@ -201,6 +205,7 @@ class DiskMapCanvas(tk.Canvas):
             self.create_text(bar_x + bar_w // 2, y + self.DISK_HEIGHT // 2,
                              text=f"Unallocated ({format_size(disk.size)})",
                              font=("Consolas", 8), fill=COLORS["text_dim"])
+            self._hit_map.append((bar_x, y, bar_x + bar_w, y + self.DISK_HEIGHT, disk.number, -1))
             return y + self.DISK_HEIGHT
 
         total_size = disk.size if disk.size > 0 else sum(p.size for p in parts)
@@ -281,9 +286,8 @@ class DiskMapCanvas(tk.Canvas):
                     self.create_text(px + pw // 2, y + 52, text=usage_text,
                                      font=("Consolas", 7), fill=COLORS["neon_cyan"])
 
-            if not is_unalloc:
-                self._hit_map.append((px, y, px + pw, y + self.DISK_HEIGHT,
-                                      part.disk_number, part.partition_number))
+            self._hit_map.append((px, y, px + pw, y + self.DISK_HEIGHT, disk.number,
+                                  -1 if is_unalloc else part.partition_number))
             px += pw + self.PART_GAP
 
         return y + self.DISK_HEIGHT
@@ -328,6 +332,7 @@ class PartitionTable(ttk.Treeview):
                 f"  Disk {disk.number} ({disk.friendly_name}, {disk.partition_style}, {format_size(disk.size)})",
                 "", "", "", "", "", ""
             ), tags=("disk",))
+            self._items[disk_id] = (disk.number, -1)  # -1: the disk itself
             for p in partitions.get(disk.number, []):
                 name = "    "
                 if p.drive_letter:
@@ -375,6 +380,9 @@ class PartitionTable(ttk.Treeview):
                 self.selection_set(iid)
                 self.see(iid)
                 return
+
+    def clear_selection(self):
+        self.selection_set(())
 
     def get_selected(self) -> Optional[Tuple[int, int]]:
         sel = self.selection()

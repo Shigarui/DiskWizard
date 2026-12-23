@@ -10,6 +10,7 @@ import sys
 import os
 from typing import Optional
 
+from version import VERSION
 from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, format_size
 from widgets import DiskMapCanvas, PartitionTable, ActionPanel, OperationQueue, COLORS, draw_glass_corner
 from dialogs import (
@@ -25,7 +26,7 @@ C = COLORS
 class DiskWizardApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("DiskWizard")
+        self.root.title(f"DiskWizard {VERSION}")
         self.root.geometry("1100x720")
         self.root.minsize(900, 550)
         self.root.configure(bg=C["bg_deep"])
@@ -34,6 +35,9 @@ class DiskWizardApp:
         self.queue = OperationQueue()
         self.selected_disk: int = -1
         self.selected_partition: int = -1
+        self._selected_identity = None
+        self._refreshing = False
+        self._refresh_again = False
 
         self._setup_styles()
         self._build_menu()
@@ -150,14 +154,12 @@ class DiskWizardApp:
         disk_menu.add_command(label="Convert to GPT", command=lambda: self._convert_style("GPT"))
         disk_menu.add_command(label="Convert to MBR", command=lambda: self._convert_style("MBR"))
         disk_menu.add_separator()
-        disk_menu.add_command(label="Rebuild MBR", command=self._rebuild_mbr)
         disk_menu.add_command(label="Surface Test", command=self._surface_test)
         disk_menu.add_separator()
         disk_menu.add_command(label="Set Offline", command=self._set_offline)
         disk_menu.add_command(label="Set Online", command=self._set_online)
         disk_menu.add_separator()
         disk_menu.add_command(label="Wipe Disk", command=self._wipe_disk)
-        disk_menu.add_command(label="Clone Disk", command=self._clone_disk)
         menubar.add_cascade(label="Disk", menu=disk_menu)
 
         part_menu = tk.Menu(menubar, tearoff=0, **menu_cfg)
@@ -187,7 +189,6 @@ class DiskWizardApp:
         menubar.add_cascade(label="Partition", menu=part_menu)
 
         wizard = tk.Menu(menubar, tearoff=0, **menu_cfg)
-        wizard.add_command(label="Clone Disk Wizard", command=self._clone_disk)
         wizard.add_command(label="Partition Recovery Wizard", command=self._not_impl)
         wizard.add_command(label="Migrate OS Wizard", command=self._not_impl)
         menubar.add_cascade(label="Wizard", menu=wizard)
@@ -242,7 +243,6 @@ class DiskWizardApp:
 
         tk.Frame(toolbar, bg=C["border_glow"], width=1).pack(side="left", fill="y", padx=6, pady=6)
 
-        add_btn("CLONE", self._clone_disk)
         add_btn("PROPERTIES", self._partition_properties)
 
         # Bottom border
@@ -322,7 +322,6 @@ class DiskWizardApp:
         self.sidebar.add_action(part, "Properties", self._partition_properties, "i")
 
         disk = self.sidebar.add_section("Disk")
-        self.sidebar.add_action(disk, "Clone Disk", self._clone_disk, "=")
         self.sidebar.add_action(disk, "Surface Test", self._surface_test, "?")
         self.sidebar.add_action(disk, "Wipe Disk", self._wipe_disk, "!")
         self.sidebar.add_action(disk, "Disk Properties", self._disk_properties, "i")
@@ -334,13 +333,35 @@ class DiskWizardApp:
     # ── data refresh ──
 
     def _refresh(self):
+        if self._refreshing:
+            self._refresh_again = True
+            return
+        self._refreshing = True
         self._set_status("Scanning disks...")
 
         def do_refresh():
-            self.manager.refresh()
-            self.root.after(0, self._update_views)
+            snapshot = error = None
+            try:
+                snapshot = self.manager.read_snapshot()
+            except Exception as e:
+                error = str(e) or type(e).__name__
+            self.root.after(0, lambda: self._refresh_done(snapshot, error))
 
         threading.Thread(target=do_refresh, daemon=True).start()
+
+    def _refresh_done(self, snapshot, error):
+        self._refreshing = False
+        if self._refresh_again:
+            self._refresh_again = False
+            self._refresh()
+        elif error:
+            # The old list may be wrong now, so nothing on it stays selected.
+            self._select(-1, -1)
+            self._set_status("Could not read the disks. Press F5 to try again.")
+            messagebox.showerror("Refresh", f"Could not read the disks:\n\n{error}")
+        else:
+            self.manager.use_snapshot(snapshot)
+            self._update_views()
 
     def _update_views(self):
         disks = self.manager.disks
@@ -349,8 +370,13 @@ class DiskWizardApp:
         for d in disks:
             unalloc[d.number] = self.manager.get_unallocated_regions(d.number)
 
+        # Keep the selection only if the same disk and partition are still there.
+        keep = (self.selected_disk, self.selected_partition)
+        if self._identity(*keep) != self._selected_identity:
+            keep = (-1, -1)
         self.disk_map.set_data(disks, parts, unalloc)
         self.table.set_data(disks, parts)
+        self._select(*keep)
         self._update_queue_label()
         self._set_status(f"{len(disks)} disk(s) | "
                          f"{sum(len(p) for p in parts.values())} partition(s)")
@@ -364,28 +390,45 @@ class DiskWizardApp:
 
     # ── selection ──
 
-    def _on_map_select(self, disk_number, partition_number):
+    def _identity(self, disk_number, partition_number):
+        disk = self.manager.get_disk(disk_number)
+        if not disk:
+            return None
+        if partition_number < 0:
+            return disk.identity
+        part = self.manager.get_partition(disk_number, partition_number)
+        return (disk.identity, part.identity) if part else None
+
+    def _select(self, disk_number, partition_number):
+        """Set the target for every command and show it in both views. -1 means none."""
         self.selected_disk = disk_number
         self.selected_partition = partition_number
-        if disk_number >= 0 and partition_number >= 0:
+        self._selected_identity = self._identity(disk_number, partition_number)
+        self.disk_map.select(disk_number, partition_number)
+        if disk_number < 0:
+            self.table.clear_selection()
+        elif self.table.get_selected() != (disk_number, partition_number):
             self.table.select_partition(disk_number, partition_number)
 
+    def _on_map_select(self, disk_number, partition_number):
+        self._select(disk_number, partition_number)
+
     def _on_table_select(self, disk_number, partition_number):
-        self.selected_disk = disk_number
-        self.selected_partition = partition_number
-        self.disk_map.select(disk_number, partition_number)
+        self._select(disk_number, partition_number)
 
     def _get_selected_partition(self) -> Optional[PartitionInfo]:
-        if self.selected_disk < 0 or self.selected_partition < 0:
+        part = None
+        if self.selected_disk >= 0 and self.selected_partition >= 0:
+            part = self.manager.get_partition(self.selected_disk, self.selected_partition)
+        if not part:
             messagebox.showinfo("No Selection", "Select a partition first.")
-            return None
-        return self.manager.get_partition(self.selected_disk, self.selected_partition)
+        return part
 
     def _get_selected_disk(self) -> Optional[DiskInfo]:
-        if self.selected_disk < 0:
+        disk = self.manager.get_disk(self.selected_disk) if self.selected_disk >= 0 else None
+        if not disk:
             messagebox.showinfo("No Selection", "Select a disk first.")
-            return None
-        return self.manager.get_disk(self.selected_disk)
+        return disk
 
     # ── queue operations ──
 
@@ -455,10 +498,10 @@ class DiskWizardApp:
         if not part:
             return
         if not messagebox.askyesno("Confirm Delete",
-                                    f"Delete {part.display_name}?\n\nAll data will be lost!",
+                                    f"Delete {part.description}?\n\nAll data will be lost!",
                                     icon="warning"):
             return
-        result = self.manager.delete_partition(part.disk_number, part.partition_number)
+        result = self.manager.delete_partition(part)
         self._show_op_result("Delete Partition", result)
 
     def _format_partition(self):
@@ -501,28 +544,28 @@ class DiskWizardApp:
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.set_active(part.disk_number, part.partition_number)
+        result = self.manager.set_active(part)
         self._show_op_result("Set Active", result)
 
     def _set_inactive(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.set_inactive(part.disk_number, part.partition_number)
+        result = self.manager.set_inactive(part)
         self._show_op_result("Set Inactive", result)
 
     def _hide_partition(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.hide_partition(part.disk_number, part.partition_number)
+        result = self.manager.hide_partition(part)
         self._show_op_result("Hide", result)
 
     def _unhide_partition(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.unhide_partition(part.disk_number, part.partition_number)
+        result = self.manager.unhide_partition(part)
         self._show_op_result("Unhide", result)
 
     def _explore_partition(self):
@@ -538,10 +581,10 @@ class DiskWizardApp:
         if not part:
             return
         if not messagebox.askyesno("Confirm Wipe",
-                                    f"Wipe {part.display_name}? ALL DATA WILL BE DESTROYED!",
+                                    f"Wipe {part.description}?\n\nALL DATA WILL BE DESTROYED!",
                                     icon="warning"):
             return
-        result = self.manager.wipe_partition(part.disk_number, part.partition_number)
+        result = self.manager.wipe_partition(part)
         self._show_op_result("Wipe Partition", result)
 
     def _partition_properties(self):
@@ -581,18 +624,8 @@ class DiskWizardApp:
                                     f"Convert Disk {disk.number} to {style}?\n\n"
                                     "All partitions must be removed first."):
             return
-        result = self.manager.convert_partition_style(disk.number, style)
+        result = self.manager.convert_partition_style(disk, style)
         self._show_op_result(f"Convert to {style}", result)
-
-    def _rebuild_mbr(self):
-        disk = self._get_selected_disk()
-        if not disk:
-            return
-        if disk.partition_style != "MBR":
-            messagebox.showinfo("Info", "Rebuild MBR is only for MBR disks.")
-            return
-        result = self.manager.rebuild_mbr(disk.number)
-        self._show_op_result("Rebuild MBR", result)
 
     def _surface_test(self):
         disk = self._get_selected_disk()
@@ -604,14 +637,14 @@ class DiskWizardApp:
         disk = self._get_selected_disk()
         if not disk:
             return
-        result = self.manager.set_offline(disk.number)
+        result = self.manager.set_offline(disk)
         self._show_op_result("Set Offline", result)
 
     def _set_online(self):
         disk = self._get_selected_disk()
         if not disk:
             return
-        result = self.manager.set_online(disk.number)
+        result = self.manager.set_online(disk)
         self._show_op_result("Set Online", result)
 
     def _wipe_disk(self):
@@ -688,13 +721,12 @@ class DiskWizardApp:
     def _about(self):
         messagebox.showinfo(
             "About DiskWizard",
-            "DiskWizard Partition Manager\n\n"
+            f"DiskWizard Partition Manager {VERSION}\n\n"
             "A standalone disk partition management tool.\n\n"
             "Features:\n"
             "  Create, delete, format partitions\n"
             "  Resize and move partitions\n"
             "  Change drive letters and labels\n"
-            "  Clone disks\n"
             "  Convert FAT32 to NTFS (preserving files)\n"
             "  Surface tests\n"
             "  Check/repair file systems\n"

@@ -4,7 +4,7 @@ DiskWizard Dialogs - Neon glass cyber theme.
 
 import tkinter as tk
 from tkinter import ttk, messagebox
-from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, format_size
+from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, FILE_SYSTEMS, format_size
 from widgets import COLORS, draw_glass_corner
 from typing import Optional, List, Callable
 
@@ -140,8 +140,8 @@ class FormatDialog(BaseDialog):
                                        sticky="w", pady=(0, 12))
 
         self.add_label("File System:", row=1)
-        self.fs_combo = self.add_combo(["NTFS", "FAT32", "exFAT"], row=1)
-        if self.partition.file_system:
+        self.fs_combo = self.add_combo(list(FILE_SYSTEMS), row=1)
+        if self.partition.file_system in FILE_SYSTEMS:
             self.fs_combo.set(self.partition.file_system)
 
         self.add_label("Volume Label:", row=2)
@@ -169,7 +169,7 @@ class FormatDialog(BaseDialog):
     def validate(self):
         return messagebox.askyesno(
             "Confirm Format",
-            f"Are you sure you want to format {self.partition.display_name}?\n\n"
+            f"Are you sure you want to format {self.partition.description}?\n\n"
             f"File System: {self.fs_combo.get()}\n"
             "All data will be PERMANENTLY LOST!",
             icon="warning", parent=self
@@ -184,23 +184,13 @@ class FormatDialog(BaseDialog):
         }
         alloc = cluster_map.get(cluster_text, 0)
 
-        if self.partition.drive_letter:
-            self.result = self.manager.format_volume(
-                self.partition.drive_letter,
-                self.fs_combo.get(),
-                self.label_entry.get(),
-                alloc,
-                self.quick_var.get(),
-            )
-        else:
-            self.result = self.manager.format_partition(
-                self.partition.disk_number,
-                self.partition.partition_number,
-                self.fs_combo.get(),
-                self.label_entry.get(),
-                alloc,
-                self.quick_var.get(),
-            )
+        self.result = self.manager.format_partition(
+            self.partition,
+            self.fs_combo.get(),
+            self.label_entry.get(),
+            alloc,
+            self.quick_var.get(),
+        )
 
 
 class CreatePartitionDialog(BaseDialog):
@@ -240,7 +230,7 @@ class CreatePartitionDialog(BaseDialog):
         self.letter_combo = self.add_combo(["Auto"] + letters, row=4)
 
         self.add_label("File System:", row=5)
-        self.fs_combo = self.add_combo(["NTFS", "FAT32", "exFAT", "None"], row=5)
+        self.fs_combo = self.add_combo([*FILE_SYSTEMS, "None"], row=5)
 
         self.add_label("Volume Label:", row=6)
         self.label_entry = self.add_entry(row=6)
@@ -278,7 +268,7 @@ class CreatePartitionDialog(BaseDialog):
             fs = ""
 
         self.result = self.manager.create_partition(
-            self.disk.number, size_bytes, letter, fs, self.label_entry.get()
+            self.disk, size_bytes, letter, fs, self.label_entry.get()
         )
 
 
@@ -286,9 +276,7 @@ class ResizeDialog(BaseDialog):
     def __init__(self, parent, partition: PartitionInfo, manager: DiskManager):
         self.partition = partition
         self.manager = manager
-        self.min_size, self.max_size = manager.get_resize_limits(
-            partition.disk_number, partition.partition_number
-        )
+        self.min_size, self.max_size = manager.get_resize_limits(partition)
         super().__init__(parent, "Move/Resize Partition", 480, 320)
 
     def build(self):
@@ -347,7 +335,7 @@ class ResizeDialog(BaseDialog):
     def apply(self):
         size_bytes = int(self.size_entry.get()) * 1024 * 1024
         self.result = self.manager.resize_partition(
-            self.partition.disk_number, self.partition.partition_number, size_bytes
+            self.partition, size_bytes
         )
 
 
@@ -378,24 +366,16 @@ class ChangeLetterDialog(BaseDialog):
 
     def apply(self):
         choice = self.letter_combo.get()
+        current = self.partition.drive_letter
         if choice == "Remove Letter":
-            if self.partition.drive_letter:
-                self.result = self.manager.remove_letter(
-                    self.partition.disk_number, self.partition.partition_number,
-                    self.partition.drive_letter
-                )
+            if current:
+                self.result = self.manager.remove_letter(self.partition)
             else:
                 self.result = OperationResult(True, "No letter to remove")
+        elif choice == f"{current}:":
+            self.result = OperationResult(True, "Drive letter unchanged")
         else:
-            new_letter = choice.replace(":", "")
-            if self.partition.drive_letter:
-                self.manager.remove_letter(
-                    self.partition.disk_number, self.partition.partition_number,
-                    self.partition.drive_letter
-                )
-            self.result = self.manager.assign_letter(
-                self.partition.disk_number, self.partition.partition_number, new_letter
-            )
+            self.result = self.manager.assign_letter(self.partition, choice.replace(":", ""))
 
 
 class LabelDialog(BaseDialog):
@@ -419,7 +399,7 @@ class LabelDialog(BaseDialog):
 
     def apply(self):
         self.result = self.manager.change_label(
-            self.partition.drive_letter, self.label_entry.get()
+            self.partition, self.label_entry.get()
         )
 
 
@@ -564,7 +544,7 @@ class InitializeDiskDialog(BaseDialog):
                        font=FONT).pack(anchor="w", padx=20)
 
     def apply(self):
-        self.result = self.manager.initialize_disk(self.disk.number, self.style_var.get())
+        self.result = self.manager.initialize_disk(self.disk, self.style_var.get())
 
 
 class CloneDiskDialog(BaseDialog):
@@ -727,7 +707,7 @@ class CheckFileSystemDialog(BaseDialog):
 
     def apply(self):
         self.result = self.manager.check_filesystem(
-            self.partition.drive_letter, fix=self.fix_var.get()
+            self.partition, fix=self.fix_var.get()
         )
 
 
@@ -760,7 +740,7 @@ class ConvertFatToNtfsDialog(BaseDialog):
         )
 
     def apply(self):
-        self.result = self.manager.convert_fat_to_ntfs(self.partition.drive_letter)
+        self.result = self.manager.convert_fat_to_ntfs(self.partition)
 
 
 class WipeDiskDialog(BaseDialog):
@@ -794,4 +774,4 @@ class WipeDiskDialog(BaseDialog):
         )
 
     def apply(self):
-        self.result = self.manager.wipe_disk(self.disk.number)
+        self.result = self.manager.wipe_disk(self.disk)
