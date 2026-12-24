@@ -6,7 +6,7 @@
   `tests/test_diskwizard.py`.
 
 <!-- shared-rules:start -->
-## Shared rules for every AI agent (v5, 2026-12-22)
+## Shared rules for every AI agent (v6, 2026-12-24)
 Source: `Biggby\Agent Rules\RULES.md` (edit there, then run its sync; never edit this block in place). A project
 section below overrides this block only under a heading "Project override" that says why.
 
@@ -38,6 +38,12 @@ section below overrides this block only under a heading "Project override" that 
    need to. Show the version in the app. Copy every new build (debug or release) to
    `G:\My Drive\Apps\<AppName>-<version>.apk` (or the app's file type), and say the version and what changed.
 5. Test before claiming done; say plainly what was not tested.
+6. Android testing: before using a phone or emulator, take a turn on the shared phone line:
+   `py "C:\Users\Grayson\Biggby\Agent Rules\phoneq.py" run --minutes N -- <command>`, or `join --minutes N --task "..."`,
+   `wait ID`, `done ID` for hands-on use. It checks ADB for a connected phone first (none: an emulator) and lines you up with
+   every other chat in every tool, short tests first. On ASK (long wait), ask Grayson if an emulator will do; unattended,
+   keep calling `wait ID` (he answers in Vreach). Use only the device it gives you (`adb -s`); never stop or wipe an
+   emulator, or kill an adb server, that you didn't start. In a sandbox, run it outside, like adb.
 
 ### 4. Instruction files and content
 - `CLAUDE.md` stays the one line `@AGENTS.md` and `GEMINI.md` the one line `@./AGENTS.md`; notes go in AGENTS.md
