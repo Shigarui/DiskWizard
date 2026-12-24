@@ -1,8 +1,8 @@
 # DiskWizard - Handoff
 
 ## Current state
-- **Version 0.3.0 (2026-12-23). Safer, but not ready for disks that matter.** No disk-changing command has been run on a real
-  or virtual disk yet.
+- **Version 0.3.1 (2026-12-23). Every disk command has passed on virtual disks. Not tried on a physical disk yet**, so start
+  with a USB stick that holds nothing important.
 - Full review of the first version: `diskwizard-20261223-161243-review.md` in Biggby's `4. Reviews`. IDs below refer to it.
 - Fixed in 0.2.0:
   - DEF-01: Rebuild MBR removed (it erased the whole disk without asking).
@@ -23,19 +23,26 @@
     recoverable. Wipe Partition does a full format, then deletes.
   - DEF-14: the last result stays in the status bar. RISK-03: dialogs grow to fit their text.
   - DEF-17 (part): Resize stops with the reason when Windows gives no limits.
-- Tests: 32 pass. The identity check also accepted this PC's real disks, read-only.
+- Fixed in 0.3.1, all found by the virtual-disk test:
+  - Wipe Partition failed: Windows refuses a full NTFS format on thinly provisioned disks and only says "Invalid Parameter".
+    Wipe now uses a full exFAT format. A normal full NTFS format explains the refusal.
+  - Wipe Disk failed on a blank disk: Windows erases only initialized disks, so the app initializes it first.
+  - FAT32 labels with accents were garbled by Windows' format: the label is set again afterwards.
+- Tests: 32 normal tests pass. `tests/run_virtual_disk_check.ps1`: 13 of 13 pass, about 22 minutes, needs administrator
+  rights. It locks itself to its own image files, and checks that no other disk changed.
 
 ## Next steps
-1. Test every disk command on VHDX disks in a VM, as administrator. Check first: Wipe Disk (also on a blank disk), Convert with a
-   labelled FAT32 volume and with an accented label, a full format over 2 minutes, Surface Test speed.
+1. Try a spare USB stick: Format, Wipe Partition, Wipe Disk, Surface Test. Not covered by the virtual disks: changes over
+   2 minutes, SSDs, 4K-sector disks, unplugging during a change, and the window itself run as administrator.
 2. DEF-13: Apply/Undo/Pending do nothing; remove them or make them work.
 3. DEF-16 (map hides small partitions), DEF-17 (Create adds up separate gaps; "Move" can't move), DEF-18 (Explore error), EFF-01
    (three PowerShell starts per refresh), CON-01 (unused menus and code).
-4. Clone (DEF-02, RISK-04) comes last.
+4. Clone (DEF-02, RISK-04) comes last. Extend the virtual-disk test before turning it on.
 
 ## Open issues
 - A running change can't be cancelled, and there is no percentage: Windows' commands don't report one here.
 - Overwriting can miss old data on SSDs. The app says so and points to the maker's tool.
+- Detaching a test disk timed out once in the first virtual-disk run. Not seen again; cause unknown.
 - Deleting a recovery partition is still allowed, after the normal warning.
 - Two identical blank sticks that report the same ID, serial and size can't be told apart.
 
@@ -47,3 +54,4 @@
 - **2026-12-23**: Moved to a permanent folder, added the shared rules, tests and a version. Fixed the critical and wrong-disk
   problems from the review (0.2.0).
 - **2026-12-23 (second batch)**: Background worker, Convert, Surface Test and Wipe (0.3.0).
+- **2026-12-23 (third batch)**: Virtual-disk test, and the three problems it found (0.3.1).

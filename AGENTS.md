@@ -61,4 +61,5 @@ section below overrides this block only under a heading "Project override" that 
 ## Build & test
 - Tests: `python -B -m unittest discover -s tests`. They never change a disk; keep it that way.
 - Run: `python DiskWizard/main.py` (asks for administrator rights).
-- Try real disk changes only on virtual disks (VHDX) inside a VM.
+- After changing a disk command, also run `tests/run_virtual_disk_check.ps1` (administrator prompt, about 22 minutes, results in
+  `tests/virtual-disk-check.log`). It runs the real commands on throwaway image files. Never weaken its TEST LOCK.

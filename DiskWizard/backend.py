@@ -69,6 +69,14 @@ function Get-CheckedPartition {
 }
 """
 
+# Windows garbles accented letters when it formats as FAT32. Setting the label again fixes it.
+# Runs after a format, on the partition in $pt.
+_FIX_FAT32_LABEL = r"""
+if ($P.fs -eq 'FAT32' -and $P.label -cmatch '[^\x20-\x7E]') {
+    Set-Volume -InputObject (Get-Volume -Partition $pt) -NewFileSystemLabel ([string]$P.label) | Out-Null
+}
+"""
+
 # The answer is base64 JSON: safe from console code pages, and a missing answer is a failure.
 _PS_WRAPPER = r"""
 try { $r = @{ ok = $true; data = @(& { @BODY@ }) } }
@@ -584,6 +592,8 @@ if ($P.fs) {
         $f = @{ FileSystem = $P.fs }
         if ($P.label) { $f.NewFileSystemLabel = [string]$P.label }
         Format-Volume -Partition $new @f -Confirm:$false -Force | Out-Null
+        $pt = $new
+""" + _FIX_FAT32_LABEL + """
     } catch { throw "The partition was created but could not be formatted: $($_.Exception.Message)" }
 }
 """
@@ -608,8 +618,14 @@ $f = @{ FileSystem = $P.fs }
 if ($P.label) { $f.NewFileSystemLabel = [string]$P.label }
 if ($P.cluster) { $f.AllocationUnitSize = [uint32]$P.cluster }
 if ($P.full) { $f.Full = $true }
-Format-Volume -Partition $pt @f -Confirm:$false -Force | Out-Null
-"""
+try { Format-Volume -Partition $pt @f -Confirm:$false -Force | Out-Null }
+catch {
+    if ($P.full -and $P.fs -eq 'NTFS' -and $_.Exception.Message -like 'Invalid Parameter*') {
+        throw "Windows refused a full NTFS format. It does that on disks that only pretend to have all their space, such as virtual disks. Use Quick Format."
+    }
+    throw
+}
+""" + _FIX_FAT32_LABEL
         return self._exec(body, f"Partition formatted as {file_system}", part=part, protect=True,
                           fs=file_system, label=label, cluster=allocation_unit, full=not quick)
 
@@ -753,10 +769,13 @@ Clear-Disk -InputObject $d -RemoveData -RemoveOEM -Confirm:$false | Out-Null
         return self._exec(body, f"Disk converted to {new_style}", disk=disk, protect=True, style=new_style)
 
     def wipe_partition(self, part: PartitionInfo) -> OperationResult:
-        """Overwrite the whole partition (a full format does that), then delete it."""
+        """Overwrite the whole partition (a full format does that), then delete it.
+
+        exFAT because Windows refuses a full NTFS format on some disks, and FAT32 has a size limit.
+        """
         body = """
 $pt = Get-CheckedPartition
-Format-Volume -Partition $pt -FileSystem NTFS -Full -Confirm:$false -Force | Out-Null
+Format-Volume -Partition $pt -FileSystem exFAT -Full -Confirm:$false -Force | Out-Null
 try { Remove-Partition -InputObject $pt -Confirm:$false | Out-Null }
 catch { throw "The files were erased, but the partition could not be deleted: $($_.Exception.Message)" }
 """
@@ -766,6 +785,10 @@ catch { throw "The files were erased, but the partition could not be deleted: $(
         """Overwrite every sector with zeros, using Windows' own erase."""
         body = """
 $d = Get-CheckedDisk
+if ($d.PartitionStyle -eq 'RAW') {  # Windows only erases initialized disks
+    Initialize-Disk -InputObject $d -PartitionStyle GPT -Confirm:$false | Out-Null
+    $d = Get-Disk -Number $d.Number
+}
 $r = Invoke-CimMethod -InputObject $d -MethodName Clear -Arguments @{
     RemoveData = $true; RemoveOEM = $true; ZeroOutEntireDisk = $true; RunAsJob = $false }
 if ($r.ReturnValue -ne 0) { throw "Windows could not erase the disk (code $($r.ReturnValue)). Treat it as not erased." }
