@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import app
 import backend
 import dialogs
+import widgets
 from backend import DiskInfo, DiskManager, PartitionInfo
 
 REAL_SPAWN = backend._spawn_ps
@@ -175,6 +176,57 @@ class Targets(Base):
         self.assertLess(body.index("-Full"), body.index("Remove-Partition"))
 
 
+class DiskMap(unittest.TestCase):
+    @staticmethod
+    def names(disk, parts):
+        return [p.partition_number if p else None for _, p in widgets.disk_segments(disk, parts)]
+
+    def test_free_space_is_shown_where_it_is(self):
+        disk = DiskInfo(1, size=100 * GB)
+        parts = [PartitionInfo(1, 2, size=20 * GB, offset=50 * GB), PartitionInfo(1, 1, size=10 * GB, offset=MB)]
+        self.assertEqual(self.names(disk, parts), [1, None, 2, None])
+        self.assertEqual(self.names(disk, []), [None])
+
+    def test_logical_drives_replace_the_extended_partition(self):
+        box = PartitionInfo(1, 2, size=50 * GB, offset=20 * GB, mbr_type=0x0F)
+        logical = [PartitionInfo(1, 3, size=10 * GB, offset=20 * GB + MB), PartitionInfo(1, 4, size=20 * GB, offset=40 * GB)]
+        first = PartitionInfo(1, 1, size=20 * GB - MB, offset=MB)
+        disk = DiskInfo(1, size=100 * GB)
+        self.assertEqual(self.names(disk, [first, box, *logical]), [1, 3, None, 4, None])
+        self.assertEqual(self.names(disk, [first, box]), [1, 2, None])
+        manager = DiskManager()
+        manager.disks, manager.partitions = [disk], {1: [first, box, *logical]}
+        self.assertEqual(manager.get_unallocated_regions(1), [(70 * GB, 30 * GB)])
+
+    def test_every_segment_gets_room_and_the_bar_is_filled(self):
+        windows = [100 * MB, 16 * MB, 511 * GB, 800 * MB]
+        self.assertEqual(widgets.segment_widths(windows, 681, 50), [50, 50, 531, 50])
+        self.assertEqual(widgets.segment_widths([3 * GB, GB], 400, 50), [300, 100])
+        for sizes, width in ((windows, 100), ([GB] * 40, 300), ([1, 1000 * GB, 1], 77), ([0, 0], 100), ([5], 60)):
+            got = widgets.segment_widths(sizes, width, 50)
+            self.assertEqual(sum(got), width)
+            self.assertGreaterEqual(min(got), 1)
+        self.assertEqual(widgets.segment_widths([], 100, 50), [])
+
+
+class Refresh(Base):
+    def test_one_powershell_start_reads_everything(self):
+        data = {"disks": [{"Number": 1, "SizeBytes": 5, "PartitionStyle": "MBR"}, {"Number": 0, "UniqueId": "u"}],
+                "partitions": [{"DiskNumber": 1, "PartitionNumber": 1, "DriveLetter": "E", "SizeBytes": 3}],
+                "volumes": [{"DriveLetter": "E", "FileSystem": "NTFS", "FileSystemLabel": "X"}]}
+        calls = []
+        with mock.patch.object(backend, "_spawn_ps", lambda s, t: calls.append(s) or reply(data=[data])):
+            self.manager.refresh()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([d.number for d in self.manager.disks], [0, 1])
+        part = self.manager.partitions[1][0]
+        self.assertEqual((part.file_system, part.file_system_label, part.disk.number), ("NTFS", "X", 1))
+
+    def test_no_list_is_an_error_not_an_empty_pc(self):
+        with self.assertRaises(backend.PsError):
+            self.manager.refresh()
+
+
 class Convert(Base):
     def convert(self, before, after="NTFS", printed="", letter="E"):
         answers = [reply(data=[{"fs": before[0], "label": before[1], "letter": letter}]),
@@ -316,6 +368,41 @@ class Window(Base):
         self.assertEqual(self.app._get_selected_disk().number, 1)
         self.assertIsNone(self.app._get_selected_partition())
         self.assertEqual(self.errors, [])
+
+    def test_small_partitions_are_drawn_and_can_be_clicked(self):
+        snapshot = make_disks()
+        snapshot[1][0] = [PartitionInfo(0, 1, size=100 * MB, offset=MB), PartitionInfo(0, 2, size=16 * MB, offset=101 * MB),
+                          PartitionInfo(0, 3, "C", 511 * GB, 117 * MB), PartitionInfo(0, 4, size=800 * MB, offset=511 * GB + 117 * MB)]
+        self.show(snapshot)
+        for number in (1, 2, 3, 4):
+            x1, y1, x2, y2 = next(h for h in self.app.disk_map._hit_map if h[4:] == (0, number))[:4]
+            self.assertGreaterEqual(x2 - x1, 50)
+            self.app.disk_map._on_click(mock.Mock(x=(x1 + x2) // 2, y=(y1 + y2) // 2))
+            self.root.update()
+            self.assertEqual(self.target(), (0, number))
+        # Text stays inside its own box, on lines that don't touch.
+        canvas = self.app.disk_map
+        texts = [canvas.bbox(i) for i in canvas.find_all() if canvas.type(i) == "text"]
+        for x1, y1, x2, y2 in (h[:4] for h in canvas._hit_map if h[4] == 0 and h[5] > 0):
+            inside = sorted((t for t in texts if x1 <= (t[0] + t[2]) / 2 <= x2 and y1 <= (t[1] + t[3]) / 2 <= y2),
+                            key=lambda t: t[1])
+            self.assertGreaterEqual(len(inside), 2)
+            self.assertTrue(all(t[0] >= x1 and t[2] <= x2 for t in inside), inside)
+            self.assertTrue(all(a[3] <= b[1] + 2 for a, b in zip(inside, inside[1:])), inside)
+
+    def test_no_controls_promise_an_undo(self):
+        def texts(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Menu):
+                    for i in range((child.index("end") if child.index("end") is not None else -1) + 1):
+                        if child.type(i) not in ("separator", "tearoff"):
+                            yield child.entrycget(i, "label")
+                elif "text" in child.keys():
+                    yield str(child.cget("text"))
+                yield from texts(child)
+        found = list(texts(self.root))
+        self.assertIn("REFRESH", found)
+        self.assertFalse([t for t in found if re.search("apply|undo|discard|pending", t, re.I)])
 
     def test_blank_disk_can_be_selected_in_both_views(self):
         self.click_row(3)

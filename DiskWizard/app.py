@@ -13,7 +13,7 @@ from typing import Optional
 
 from version import VERSION
 from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, CONVERTIBLE, format_size
-from widgets import DiskMapCanvas, PartitionTable, ActionPanel, OperationQueue, COLORS, draw_glass_corner
+from widgets import DiskMapCanvas, PartitionTable, ActionPanel, COLORS, draw_glass_corner
 from dialogs import (
     FormatDialog, CreatePartitionDialog, ResizeDialog, ChangeLetterDialog,
     LabelDialog, PropertiesDialog, DiskPropertiesDialog, InitializeDiskDialog,
@@ -33,7 +33,6 @@ class DiskWizardApp:
         self.root.configure(bg=C["bg_deep"])
 
         self.manager = DiskManager()
-        self.queue = OperationQueue()
         self.selected_disk: int = -1
         self.selected_partition: int = -1
         self._selected_identity = None
@@ -134,11 +133,6 @@ class DiskWizardApp:
         menubar = tk.Menu(self.root, **menu_cfg)
 
         general = tk.Menu(menubar, tearoff=0, **menu_cfg)
-        general.add_command(label="Apply Pending Operations", command=self._apply_operations,
-                            accelerator="Ctrl+A")
-        general.add_command(label="Undo Last Operation", command=self._undo_last)
-        general.add_command(label="Discard All Operations", command=self._discard_all)
-        general.add_separator()
         general.add_command(label="Refresh", command=self._refresh, accelerator="F5")
         general.add_separator()
         general.add_command(label="Exit", command=self._exit, accelerator="Alt+F4")
@@ -206,8 +200,6 @@ class DiskWizardApp:
         self.root.config(menu=menubar)
 
         self.root.bind("<F5>", lambda e: self._refresh())
-        self.root.bind("<Control-a>", lambda e: self._apply_operations())
-        self.root.bind("<Control-z>", lambda e: self._undo_last())
 
     def _build_toolbar(self):
         toolbar = tk.Frame(self.root, bg=C["bg_panel"], bd=0)
@@ -230,12 +222,6 @@ class DiskWizardApp:
             btn.bind("<Enter>", lambda e: btn.configure(bg=C["bg_hover"], fg=C["neon_blue"]))
             btn.bind("<Leave>", lambda e: btn.configure(bg=btn_bg, fg=fg))
             return btn
-
-        self.apply_btn = add_btn("APPLY", self._apply_operations, fg=C["neon_cyan"])
-        self.undo_btn = add_btn("UNDO", self._undo_last)
-        self.discard_btn = add_btn("DISCARD", self._discard_all)
-
-        tk.Frame(toolbar, bg=C["border_glow"], width=1).pack(side="left", fill="y", padx=6, pady=6)
 
         add_btn("REFRESH", self._refresh, fg=C["neon_blue"])
 
@@ -299,10 +285,6 @@ class DiskWizardApp:
                                      bg=C["bg_panel"], fg=C["text_dim"],
                                      font=("Consolas", 8), anchor="w", padx=10)
         self.status_label.pack(side="left", fill="x", expand=True)
-        self.queue_label = tk.Label(self.statusbar, text="PENDING: 0",
-                                    bg=C["bg_panel"], fg=C["neon_orange"],
-                                    font=("Consolas", 8, "bold"), anchor="e", padx=10)
-        self.queue_label.pack(side="right")
         self.busy_bar = ttk.Progressbar(self.statusbar, mode="indeterminate", length=120)
 
     def _populate_sidebar(self):
@@ -312,11 +294,6 @@ class DiskWizardApp:
                           highlightthickness=0, bd=0)
         glass.pack(fill="x")
         draw_glass_corner(glass, 0, 0, 35, "tl")
-
-        ops = self.sidebar.add_section("Operations")
-        self.sidebar.add_action(ops, "Apply Changes", self._apply_operations, ">")
-        self.sidebar.add_action(ops, "Undo Last", self._undo_last, "<")
-        self.sidebar.add_action(ops, "Discard All", self._discard_all, "x")
 
         part = self.sidebar.add_section("Partition")
         self.sidebar.add_action(part, "Create", self._create_partition, "+")
@@ -446,17 +423,12 @@ class DiskWizardApp:
         self.disk_map.set_data(disks, parts, unalloc)
         self.table.set_data(disks, parts)
         self._select(*keep)
-        self._update_queue_label()
         if not self._busy:
             self._set_status(" | ".join(filter(None, [
                 self._last_result, f"{len(disks)} disk(s)", f"{sum(len(p) for p in parts.values())} partition(s)"])))
 
     def _set_status(self, text):
         self.status_label.configure(text=text)
-
-    def _update_queue_label(self):
-        n = self.queue.count
-        self.queue_label.configure(text=f"PENDING: {n}")
 
     # ── selection ──
 
@@ -503,58 +475,6 @@ class DiskWizardApp:
         if not disk:
             messagebox.showinfo("No Selection", "Select a disk first.")
         return disk
-
-    # ── queue operations ──
-
-    def _apply_operations(self):
-        if self.queue.count == 0:
-            messagebox.showinfo("Nothing to Apply", "No pending operations.")
-            return
-        if not messagebox.askyesno("Apply Operations",
-                                    f"Apply {self.queue.count} pending operation(s)?"):
-            return
-
-        self._set_status("Applying operations...")
-
-        def do_apply():
-            results = self.queue.apply_all(
-                lambda i, n, desc: self.root.after(
-                    0, lambda: self._set_status(f"[{i+1}/{n}] {desc}"))
-            )
-            self.root.after(0, lambda: self._show_results(results))
-
-        threading.Thread(target=do_apply, daemon=True).start()
-
-    def _show_results(self, results):
-        success = sum(1 for _, _, r in results if r.success)
-        failed = len(results) - success
-        msg = f"Completed: {success} succeeded, {failed} failed.\n\n"
-        for name, desc, result in results:
-            status = "OK" if result.success else "FAIL"
-            msg += f"  [{status}] {desc}"
-            if not result.success:
-                msg += f" - {result.message}"
-            msg += "\n"
-
-        if failed:
-            messagebox.showwarning("Results", msg)
-        else:
-            messagebox.showinfo("Results", msg)
-        self._refresh()
-
-    def _undo_last(self):
-        desc = self.queue.undo_last()
-        if desc:
-            self._set_status(f"Undone: {desc}")
-        else:
-            self._set_status("Nothing to undo")
-        self._update_queue_label()
-
-    def _discard_all(self):
-        if self.queue.count > 0:
-            self.queue.discard_all()
-            self._set_status("All pending operations discarded")
-            self._update_queue_label()
 
     # ── partition operations ──
 

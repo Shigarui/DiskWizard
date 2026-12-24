@@ -81,7 +81,7 @@ if ($P.fs -eq 'FAT32' -and $P.label -cmatch '[^\x20-\x7E]') {
 _PS_WRAPPER = r"""
 try { $r = @{ ok = $true; data = @(& { @BODY@ }) } }
 catch { $r = @{ ok = $false; error = [string]$_.Exception.Message } }
-$j = ConvertTo-Json $r -Depth 6 -Compress
+$j = ConvertTo-Json $r -Depth 8 -Compress
 'DWRESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j))
 """
 
@@ -324,6 +324,11 @@ class PartitionInfo:
         return " ".join(parts)
 
     @property
+    def is_extended(self) -> bool:
+        """An MBR extended partition: a box that holds logical drives."""
+        return not self.gpt_type and self.mbr_type in (0x05, 0x0F)
+
+    @property
     def type_display(self) -> str:
         if self.gpt_type:
             gt = self.gpt_type.lower()
@@ -339,6 +344,81 @@ class OperationResult:
     success: bool
     message: str
     output: str = ""
+
+
+_READ_DISKS = """
+Get-Disk | ForEach-Object {
+    [PSCustomObject]@{
+        Number = $_.Number
+        FriendlyName = if ($_.FriendlyName) { $_.FriendlyName } else { "" }
+        Model = if ($_.Model) { $_.Model } else { "" }
+        SerialNumber = if ($_.SerialNumber) { $_.SerialNumber.Trim() } else { "" }
+        SizeBytes = [long]$_.Size
+        AllocatedBytes = [long]$_.AllocatedSize
+        PartitionStyle = $_.PartitionStyle.ToString()
+        HealthStatus = $_.HealthStatus.ToString()
+        OperationalStatus = $_.OperationalStatus.ToString()
+        BusType = $_.BusType.ToString()
+        IsSystem = [bool]$_.IsSystem
+        IsBoot = [bool]$_.IsBoot
+        IsOffline = [bool]$_.IsOffline
+        LogicalSectorSize = [int]$_.LogicalSectorSize
+        PhysicalSectorSize = [int]$_.PhysicalSectorSize
+        UniqueId = if ($_.UniqueId) { $_.UniqueId.ToString() } else { "" }
+        Guid = [string]$_.Guid
+        Signature = [string]$_.Signature
+    }
+}
+"""
+
+_READ_PARTITIONS = """
+Get-Partition | ForEach-Object {
+    $letter = ""
+    if ($_.DriveLetter -and $_.DriveLetter -ne [char]0) {
+        $letter = $_.DriveLetter.ToString()
+    }
+    $paths = @()
+    try { $paths = @($_.AccessPaths | Where-Object { $_ }) } catch {}
+    [PSCustomObject]@{
+        DiskNumber = [int]$_.DiskNumber
+        PartitionNumber = [int]$_.PartitionNumber
+        DriveLetter = $letter
+        SizeBytes = [long]$_.Size
+        OffsetBytes = [long]$_.Offset
+        Type = $_.Type.ToString()
+        IsActive = [bool]$_.IsActive
+        IsHidden = [bool]$_.IsHidden
+        IsBoot = [bool]$_.IsBoot
+        IsSystem = [bool]$_.IsSystem
+        IsReadOnly = [bool]$_.IsReadOnly
+        GptType = if ($_.GptType) { $_.GptType.ToString() } else { "" }
+        MbrType = if ($_.MbrType -ne $null) { [int]$_.MbrType } else { 0 }
+        Guid = if ($_.Guid) { $_.Guid.ToString() } else { "" }
+        AccessPaths = $paths
+    }
+}
+"""
+
+_READ_VOLUMES = """
+Get-Volume | ForEach-Object {
+    $letter = ""
+    if ($_.DriveLetter -and $_.DriveLetter -ne [char]0) {
+        $letter = $_.DriveLetter.ToString()
+    }
+    if ($letter) {
+        [PSCustomObject]@{
+            DriveLetter = $letter
+            FileSystemLabel = if ($_.FileSystemLabel) { $_.FileSystemLabel } else { "" }
+            FileSystem = if ($_.FileSystem) { $_.FileSystem } else { "" }
+            DriveType = $_.DriveType.ToString()
+            SizeBytes = [long]$_.Size
+            RemainingBytes = [long]$_.SizeRemaining
+            HealthStatus = $_.HealthStatus.ToString()
+            AllocationUnitSize = if ($_.AllocationUnitSize) { [int]$_.AllocationUnitSize } else { 0 }
+        }
+    }
+}
+"""
 
 
 def _target(disk: Optional[DiskInfo] = None, part: Optional[PartitionInfo] = None,
@@ -365,9 +445,16 @@ class DiskManager:
 
     def read_snapshot(self) -> tuple:
         """Read the disks without touching the current lists. Safe on a worker thread."""
-        disks = self._load_disks()
-        partitions = self._load_partitions()
-        volumes = self._load_volumes()
+        # One script for everything: starting PowerShell is the slow part, and the lists match.
+        found = _run_ps("[PSCustomObject]@{\n"
+                        f"disks = @({_READ_DISKS})\n"
+                        f"partitions = @({_READ_PARTITIONS})\n"
+                        f"volumes = @({_READ_VOLUMES})\n}}")
+        if not found:
+            raise PsError("Windows gave no disk list.")
+        disks = self._parse_disks(found[0]["disks"] or [])
+        partitions = self._parse_partitions(found[0]["partitions"] or [])
+        volumes = self._parse_volumes(found[0]["volumes"] or [])
         self._correlate(disks, partitions, volumes)
         return disks, partitions, volumes
 
@@ -375,32 +462,8 @@ class DiskManager:
         """Call on the window's thread, together with redrawing, so both always match."""
         self.disks, self.partitions, self._volumes = snapshot
 
-    def _load_disks(self):
-        script = """
-Get-Disk | ForEach-Object {
-    [PSCustomObject]@{
-        Number = $_.Number
-        FriendlyName = if ($_.FriendlyName) { $_.FriendlyName } else { "" }
-        Model = if ($_.Model) { $_.Model } else { "" }
-        SerialNumber = if ($_.SerialNumber) { $_.SerialNumber.Trim() } else { "" }
-        SizeBytes = [long]$_.Size
-        AllocatedBytes = [long]$_.AllocatedSize
-        PartitionStyle = $_.PartitionStyle.ToString()
-        HealthStatus = $_.HealthStatus.ToString()
-        OperationalStatus = $_.OperationalStatus.ToString()
-        BusType = $_.BusType.ToString()
-        IsSystem = [bool]$_.IsSystem
-        IsBoot = [bool]$_.IsBoot
-        IsOffline = [bool]$_.IsOffline
-        LogicalSectorSize = [int]$_.LogicalSectorSize
-        PhysicalSectorSize = [int]$_.PhysicalSectorSize
-        UniqueId = if ($_.UniqueId) { $_.UniqueId.ToString() } else { "" }
-        Guid = [string]$_.Guid
-        Signature = [string]$_.Signature
-    }
-}
-"""
-        rows = _run_ps(script)
+    @staticmethod
+    def _parse_disks(rows: list):
         disks = []
         for r in rows:
             ps = str(r.get("PartitionStyle", "Unknown") or "Unknown")
@@ -433,35 +496,8 @@ Get-Disk | ForEach-Object {
         disks.sort(key=lambda d: d.number)
         return disks
 
-    def _load_partitions(self):
-        script = """
-Get-Partition | ForEach-Object {
-    $letter = ""
-    if ($_.DriveLetter -and $_.DriveLetter -ne [char]0) {
-        $letter = $_.DriveLetter.ToString()
-    }
-    $paths = @()
-    try { $paths = @($_.AccessPaths | Where-Object { $_ }) } catch {}
-    [PSCustomObject]@{
-        DiskNumber = [int]$_.DiskNumber
-        PartitionNumber = [int]$_.PartitionNumber
-        DriveLetter = $letter
-        SizeBytes = [long]$_.Size
-        OffsetBytes = [long]$_.Offset
-        Type = $_.Type.ToString()
-        IsActive = [bool]$_.IsActive
-        IsHidden = [bool]$_.IsHidden
-        IsBoot = [bool]$_.IsBoot
-        IsSystem = [bool]$_.IsSystem
-        IsReadOnly = [bool]$_.IsReadOnly
-        GptType = if ($_.GptType) { $_.GptType.ToString() } else { "" }
-        MbrType = if ($_.MbrType -ne $null) { [int]$_.MbrType } else { 0 }
-        Guid = if ($_.Guid) { $_.Guid.ToString() } else { "" }
-        AccessPaths = $paths
-    }
-}
-"""
-        rows = _run_ps(script)
+    @staticmethod
+    def _parse_partitions(rows: list):
         partitions = {}
         for r in rows:
             dn = int(r.get("DiskNumber", 0))
@@ -487,28 +523,8 @@ Get-Partition | ForEach-Object {
             parts.sort(key=lambda p: p.offset)
         return partitions
 
-    def _load_volumes(self):
-        script = """
-Get-Volume | ForEach-Object {
-    $letter = ""
-    if ($_.DriveLetter -and $_.DriveLetter -ne [char]0) {
-        $letter = $_.DriveLetter.ToString()
-    }
-    if ($letter) {
-        [PSCustomObject]@{
-            DriveLetter = $letter
-            FileSystemLabel = if ($_.FileSystemLabel) { $_.FileSystemLabel } else { "" }
-            FileSystem = if ($_.FileSystem) { $_.FileSystem } else { "" }
-            DriveType = $_.DriveType.ToString()
-            SizeBytes = [long]$_.Size
-            RemainingBytes = [long]$_.SizeRemaining
-            HealthStatus = $_.HealthStatus.ToString()
-            AllocationUnitSize = if ($_.AllocationUnitSize) { [int]$_.AllocationUnitSize } else { 0 }
-        }
-    }
-}
-"""
-        rows = _run_ps(script)
+    @staticmethod
+    def _parse_volumes(rows: list):
         volumes = {}
         for r in rows:
             letter = str(r.get("DriveLetter", "") or "")
@@ -562,7 +578,7 @@ Get-Volume | ForEach-Object {
                 gap = p.offset - pos
                 if gap > 1048576:
                     regions.append((pos, gap))
-            pos = p.offset + p.size
+            pos = max(pos, p.offset + p.size)  # logical drives lie inside an extended partition
         if pos < disk.size:
             gap = disk.size - pos
             if gap > 1048576:

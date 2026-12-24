@@ -1,9 +1,9 @@
 # DiskWizard - Handoff
 
 ## Current state
-- **Version 0.3.1 (2026-12-23). Every disk command except Clone (off) and
-  Check File System's "fix errors" mode has passed on virtual disks. Not tried on a physical disk yet**, so start
-  with a USB stick that holds nothing important.
+- **Version 0.4.0 (2026-12-23).** Every disk command except Clone (off) and Check File System's "fix errors" mode passed on
+  virtual disks in 0.3.1; the commands haven't changed since. **Not tried on a physical disk yet**, so start with a USB stick
+  that holds nothing important.
 - Full review of the first version: `diskwizard-20261223-161243-review.md` in Biggby's `4. Reviews`. IDs below refer to it.
 - Fixed in 0.2.0:
   - DEF-01: Rebuild MBR removed (it erased the whole disk without asking).
@@ -29,16 +29,20 @@
     Wipe now uses a full exFAT format. A normal full NTFS format explains the refusal.
   - Wipe Disk failed on a blank disk: Windows erases only initialized disks, so the app initializes it first.
   - FAT32 labels with accents were garbled by Windows' format: the label is set again afterwards.
-- Tests: 32 normal tests pass. `tests/run_virtual_disk_check.ps1`: 13 of 13 pass, about 22 minutes, needs administrator
-  rights. It locks itself to its own image files, and checks that no other disk changed.
+- Fixed in 0.4.0:
+  - DEF-13: Apply, Undo, Discard and the pending counter are removed. Changes run right after they are confirmed; there is no undo.
+  - DEF-16: the map shows every partition and gap in disk order. Small ones get a minimum width, so widths aren't exactly to
+    scale. Logical drives replace their extended partition, and free space no longer counts them twice.
+  - EFF-01: one PowerShell start per refresh. Median of 4 runs: 2.3 s, was 6.4 s, with the same result.
+- Tests: 39 normal tests pass. `tests/run_virtual_disk_check.ps1`: 13 of 13 passed on 0.3.1 (about 22 minutes, needs
+  administrator rights). On 0.4.0 only the MBR and blank-disk tests were rerun; both pass. It locks itself to its own
+  image files, and checks that no other disk changed.
 
 ## Next steps
 1. Try a spare USB stick: Format, Wipe Partition, Wipe Disk, Surface Test. Not covered by the virtual disks: changes over
    2 minutes, SSDs, 4K-sector disks, unplugging during a change, Check File System's "fix errors" mode, and the window itself run as administrator.
-2. DEF-13: Apply/Undo/Pending do nothing; remove them or make them work.
-3. DEF-16 (map hides small partitions), DEF-17 (Create adds up separate gaps; "Move" can't move), DEF-18 (Explore error), EFF-01
-   (three PowerShell starts per refresh), CON-01 (unused menus and code).
-4. Clone (DEF-02, RISK-04) comes last. Extend the virtual-disk test before turning it on.
+2. DEF-17 (Create adds up separate gaps; "Move" can't move), DEF-18 (Explore error), CON-01 (unused menus and code).
+3. Clone (DEF-02, RISK-04) comes last. Extend the virtual-disk test before turning it on.
 
 ## Open issues
 - A running change can't be cancelled, and there is no percentage: Windows' commands don't report one here.
@@ -56,3 +60,4 @@
   problems from the review (0.2.0).
 - **2026-12-23 (second batch)**: Background worker, Convert, Surface Test and Wipe (0.3.0).
 - **2026-12-23 (third batch)**: Virtual-disk test, and the three problems it found (0.3.1).
+- **2026-12-23 (fourth batch)**: Removed Apply/Undo/Pending, redrew the disk map, faster refresh (0.4.0).
