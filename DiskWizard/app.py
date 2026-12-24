@@ -6,12 +6,13 @@ Neon glass cyber theme.
 import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
-import sys
-import os
+import time
+from functools import partial
+from queue import Empty, SimpleQueue
 from typing import Optional
 
 from version import VERSION
-from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, format_size
+from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, CONVERTIBLE, format_size
 from widgets import DiskMapCanvas, PartitionTable, ActionPanel, OperationQueue, COLORS, draw_glass_corner
 from dialogs import (
     FormatDialog, CreatePartitionDialog, ResizeDialog, ChangeLetterDialog,
@@ -38,6 +39,11 @@ class DiskWizardApp:
         self._selected_identity = None
         self._refreshing = False
         self._refresh_again = False
+        self._busy: Optional[str] = None  # what is running now; only one thing at a time
+        self._busy_since = 0.0
+        self._clock = None
+        self._last_result = ""
+        self.root.protocol("WM_DELETE_WINDOW", self._exit)
 
         self._setup_styles()
         self._build_menu()
@@ -135,7 +141,7 @@ class DiskWizardApp:
         general.add_separator()
         general.add_command(label="Refresh", command=self._refresh, accelerator="F5")
         general.add_separator()
-        general.add_command(label="Exit", command=self.root.quit, accelerator="Alt+F4")
+        general.add_command(label="Exit", command=self._exit, accelerator="Alt+F4")
         menubar.add_cascade(label="General", menu=general)
 
         view = tk.Menu(menubar, tearoff=0, **menu_cfg)
@@ -297,6 +303,7 @@ class DiskWizardApp:
                                     bg=C["bg_panel"], fg=C["neon_orange"],
                                     font=("Consolas", 8, "bold"), anchor="e", padx=10)
         self.queue_label.pack(side="right")
+        self.busy_bar = ttk.Progressbar(self.statusbar, mode="indeterminate", length=120)
 
     def _populate_sidebar(self):
         self.sidebar.clear()
@@ -332,22 +339,84 @@ class DiskWizardApp:
 
     # ── data refresh ──
 
+    def _in_background(self, work, done):
+        """Run work() on a thread, then done(value, error) here on the window's thread."""
+        box = SimpleQueue()
+
+        def run():
+            try:
+                box.put((work(), None))
+            except Exception as e:
+                box.put((None, str(e) or type(e).__name__))
+
+        def poll():
+            try:
+                value, error = box.get_nowait()
+            except Empty:
+                self.root.after(100, poll)
+            else:
+                done(value, error)
+
+        threading.Thread(target=run, daemon=True).start()
+        self.root.after(50, poll)
+
+    def _set_busy(self, name: Optional[str]) -> bool:
+        """Claim the app for one job, or release it with None. False if something else is running."""
+        if name and self._blocked():
+            return False
+        self._busy = name
+        if name:
+            self._busy_since = time.monotonic()
+            self.busy_bar.pack(side="right", padx=6)
+            self.busy_bar.start(20)
+            self._show_elapsed()
+        else:
+            if self._clock:
+                self.root.after_cancel(self._clock)
+                self._clock = None
+            self.busy_bar.stop()
+            self.busy_bar.pack_forget()
+            self._set_status("Ready")
+        return True
+
+    def _show_elapsed(self):
+        m, s = divmod(int(time.monotonic() - self._busy_since), 60)
+        self._set_status(f"{self._busy}... {m}:{s:02d}  (don't unplug the disk)")
+        self._clock = self.root.after(1000, self._show_elapsed)
+
+    def _blocked(self) -> bool:
+        if self._busy:
+            messagebox.showinfo("Please wait", f"{self._busy} is still running. Wait for it to finish.")
+        return bool(self._busy)
+
+    def _run(self, name, work):
+        """Run one change in the background. Nothing else can start until it is done."""
+        if not self._set_busy(name):
+            return
+
+        def done(result, error):
+            self._set_busy(None)
+            self._show_op_result(name, OperationResult(False, error) if error else result)
+
+        self._in_background(work, done)
+
+    def _exit(self):
+        if self._busy and not messagebox.askyesno(
+                "Still running", f"{self._busy} is still running.\n\nClosing now can leave the disk half changed. "
+                "Close anyway?", icon="warning", default="no"):
+            return
+        self.root.quit()
+
     def _refresh(self):
+        if self._busy:
+            return  # a refresh follows when it finishes
         if self._refreshing:
             self._refresh_again = True
             return
         self._refreshing = True
         self._set_status("Scanning disks...")
 
-        def do_refresh():
-            snapshot = error = None
-            try:
-                snapshot = self.manager.read_snapshot()
-            except Exception as e:
-                error = str(e) or type(e).__name__
-            self.root.after(0, lambda: self._refresh_done(snapshot, error))
-
-        threading.Thread(target=do_refresh, daemon=True).start()
+        self._in_background(self.manager.read_snapshot, self._refresh_done)
 
     def _refresh_done(self, snapshot, error):
         self._refreshing = False
@@ -378,8 +447,9 @@ class DiskWizardApp:
         self.table.set_data(disks, parts)
         self._select(*keep)
         self._update_queue_label()
-        self._set_status(f"{len(disks)} disk(s) | "
-                         f"{sum(len(p) for p in parts.values())} partition(s)")
+        if not self._busy:
+            self._set_status(" | ".join(filter(None, [
+                self._last_result, f"{len(disks)} disk(s)", f"{sum(len(p) for p in parts.values())} partition(s)"])))
 
     def _set_status(self, text):
         self.status_label.configure(text=text)
@@ -417,6 +487,8 @@ class DiskWizardApp:
         self._select(disk_number, partition_number)
 
     def _get_selected_partition(self) -> Optional[PartitionInfo]:
+        if self._blocked():
+            return None
         part = None
         if self.selected_disk >= 0 and self.selected_partition >= 0:
             part = self.manager.get_partition(self.selected_disk, self.selected_partition)
@@ -425,6 +497,8 @@ class DiskWizardApp:
         return part
 
     def _get_selected_disk(self) -> Optional[DiskInfo]:
+        if self._blocked():
+            return None
         disk = self.manager.get_disk(self.selected_disk) if self.selected_disk >= 0 else None
         if not disk:
             messagebox.showinfo("No Selection", "Select a disk first.")
@@ -491,7 +565,7 @@ class DiskWizardApp:
         dlg = CreatePartitionDialog(self.root, disk, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Create Partition", dlg.result)
+            self._run("Create Partition", dlg.result)
 
     def _delete_partition(self):
         part = self._get_selected_partition()
@@ -501,8 +575,7 @@ class DiskWizardApp:
                                     f"Delete {part.description}?\n\nAll data will be lost!",
                                     icon="warning"):
             return
-        result = self.manager.delete_partition(part)
-        self._show_op_result("Delete Partition", result)
+        self._run("Delete Partition", partial(self.manager.delete_partition, part))
 
     def _format_partition(self):
         part = self._get_selected_partition()
@@ -511,16 +584,25 @@ class DiskWizardApp:
         dlg = FormatDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Format", dlg.result)
+            self._run("Format", dlg.result)
 
     def _resize_partition(self):
         part = self._get_selected_partition()
         if not part:
             return
-        dlg = ResizeDialog(self.root, part, self.manager)
-        self.root.wait_window(dlg)
-        if dlg.result:
-            self._show_op_result("Resize", dlg.result)
+        self._set_busy("Reading size limits")
+
+        def ready(limits, error):
+            self._set_busy(None)
+            if error:
+                messagebox.showerror("Resize", f"This partition can't be resized:\n\n{error}")
+                return
+            dlg = ResizeDialog(self.root, part, self.manager, limits)
+            self.root.wait_window(dlg)
+            if dlg.result:
+                self._run("Resize", dlg.result)
+
+        self._in_background(partial(self.manager.get_resize_limits, part), ready)
 
     def _change_letter(self):
         part = self._get_selected_partition()
@@ -529,7 +611,7 @@ class DiskWizardApp:
         dlg = ChangeLetterDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Change Letter", dlg.result)
+            self._run("Change Letter", dlg.result)
 
     def _change_label(self):
         part = self._get_selected_partition()
@@ -538,35 +620,31 @@ class DiskWizardApp:
         dlg = LabelDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Change Label", dlg.result)
+            self._run("Change Label", dlg.result)
 
     def _set_active(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.set_active(part)
-        self._show_op_result("Set Active", result)
+        self._run("Set Active", partial(self.manager.set_active, part))
 
     def _set_inactive(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.set_inactive(part)
-        self._show_op_result("Set Inactive", result)
+        self._run("Set Inactive", partial(self.manager.set_inactive, part))
 
     def _hide_partition(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.hide_partition(part)
-        self._show_op_result("Hide", result)
+        self._run("Hide", partial(self.manager.hide_partition, part))
 
     def _unhide_partition(self):
         part = self._get_selected_partition()
         if not part:
             return
-        result = self.manager.unhide_partition(part)
-        self._show_op_result("Unhide", result)
+        self._run("Unhide", partial(self.manager.unhide_partition, part))
 
     def _explore_partition(self):
         part = self._get_selected_partition()
@@ -581,11 +659,12 @@ class DiskWizardApp:
         if not part:
             return
         if not messagebox.askyesno("Confirm Wipe",
-                                    f"Wipe {part.description}?\n\nALL DATA WILL BE DESTROYED!",
+                                    f"Wipe {part.description}?\n\nThe whole partition is overwritten, which can take hours, "
+                                    "and then deleted. This cannot be undone.\n\n"
+                                    "On an SSD, overwriting can miss some old data.",
                                     icon="warning"):
             return
-        result = self.manager.wipe_partition(part)
-        self._show_op_result("Wipe Partition", result)
+        self._run("Wipe Partition", partial(self.manager.wipe_partition, part))
 
     def _partition_properties(self):
         part = self._get_selected_partition()
@@ -604,7 +683,7 @@ class DiskWizardApp:
         dlg = InitializeDiskDialog(self.root, disk, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Initialize Disk", dlg.result)
+            self._run("Initialize Disk", dlg.result)
 
     def _disk_properties(self):
         disk = self._get_selected_disk()
@@ -624,28 +703,25 @@ class DiskWizardApp:
                                     f"Convert Disk {disk.number} to {style}?\n\n"
                                     "All partitions must be removed first."):
             return
-        result = self.manager.convert_partition_style(disk, style)
-        self._show_op_result(f"Convert to {style}", result)
+        self._run(f"Convert to {style}", partial(self.manager.convert_partition_style, disk, style))
 
     def _surface_test(self):
         disk = self._get_selected_disk()
         if not disk:
             return
-        SurfaceTestDialog(self.root, disk, self.manager)
+        SurfaceTestDialog(self.root, disk, self.manager, self._set_busy)
 
     def _set_offline(self):
         disk = self._get_selected_disk()
         if not disk:
             return
-        result = self.manager.set_offline(disk)
-        self._show_op_result("Set Offline", result)
+        self._run("Set Offline", partial(self.manager.set_offline, disk))
 
     def _set_online(self):
         disk = self._get_selected_disk()
         if not disk:
             return
-        result = self.manager.set_online(disk)
-        self._show_op_result("Set Online", result)
+        self._run("Set Online", partial(self.manager.set_online, disk))
 
     def _wipe_disk(self):
         disk = self._get_selected_disk()
@@ -654,7 +730,7 @@ class DiskWizardApp:
         dlg = WipeDiskDialog(self.root, disk, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Wipe Disk", dlg.result)
+            self._run("Wipe Disk", dlg.result)
 
     def _clone_disk(self):
         disk = self._get_selected_disk()
@@ -684,19 +760,19 @@ class DiskWizardApp:
         dlg = CheckFileSystemDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Check File System", dlg.result)
+            self._run("Check File System", dlg.result)
 
     def _convert_fat(self):
         part = self._get_selected_partition()
         if not part:
             return
-        if not part.file_system or "FAT" not in part.file_system.upper():
-            messagebox.showinfo("Info", "This partition is not FAT32.")
+        if part.file_system.upper() not in CONVERTIBLE:
+            messagebox.showinfo("Info", "Only FAT and FAT32 partitions with a drive letter can be converted.")
             return
         dlg = ConvertFatToNtfsDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
         if dlg.result:
-            self._show_op_result("Convert FAT>NTFS", dlg.result)
+            self._run("Convert FAT>NTFS", dlg.result)
 
     def _toggle_sidebar(self):
         pass
@@ -705,15 +781,11 @@ class DiskWizardApp:
         pass
 
     def _show_op_result(self, name, result):
-        if isinstance(result, OperationResult):
-            if result.success:
-                self._set_status(f"{name}: {result.message}")
-            else:
-                messagebox.showerror(name, f"Failed: {result.message}")
-            self._refresh()
-        else:
-            self._set_status(f"{name} completed")
-            self._refresh()
+        self._last_result = f"{name}: {result.message if result.success else 'failed'}"
+        self._set_status(self._last_result)
+        if not result.success:
+            messagebox.showerror(name, f"Failed: {result.message}")
+        self._refresh()
 
     def _not_impl(self):
         messagebox.showinfo("Coming Soon", "This feature is not yet implemented.")

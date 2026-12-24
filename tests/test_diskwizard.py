@@ -10,6 +10,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import tkinter as tk
 import unittest
 from unittest import mock
@@ -25,7 +28,7 @@ from backend import DiskInfo, DiskManager, PartitionInfo
 REAL_SPAWN = backend._spawn_ps
 GB = 1 << 30
 MB = 1 << 20
-CHANGES = re.compile(r"\b(New|Remove|Format|Resize|Set|Repair|Clear|Initialize)-(Partition|PartitionAccessPath|Volume|Disk)\b")
+CHANGES = re.compile(r"\b(New|Remove|Format|Resize|Set|Repair|Clear|Initialize)-(Partition|PartitionAccessPath|Volume|Disk)\b|Invoke-CimMethod")
 LABELS = ["Bob's", "';calc;#", "\u2019;calc;#", "M\u00fcsic", "Caf\u00e9", "\u65e5\u672c\u8a9e", "$(1+1)`\"", "@BODY@"]
 
 
@@ -68,7 +71,7 @@ class Base(unittest.TestCase):
             self.scripts.append(script)
             return reply()
         for target in (mock.patch.object(backend, "_spawn_ps", fake),
-                       mock.patch.object(backend, "_run_cmd", side_effect=AssertionError("no programs in tests"))):
+                       mock.patch.object(backend, "_run_convert", side_effect=AssertionError("no programs in tests"))):
             target.start()
             self.addCleanup(target.stop)
         self.manager = DiskManager()
@@ -84,7 +87,7 @@ class Base(unittest.TestCase):
             lambda: m.unhide_partition(p), lambda: m.set_offline(d), lambda: m.set_online(d),
             lambda: m.check_filesystem(p, False), lambda: m.check_filesystem(p, True),
             lambda: m.initialize_disk(d, "GPT"), lambda: m.convert_partition_style(d, "GPT"),
-            lambda: m.wipe_partition(p), lambda: m.wipe_disk(d),
+            lambda: m.wipe_partition(p), lambda: m.wipe_disk(d), lambda: m.wipe_disk(d, erase=False),
         ]
 
 
@@ -98,7 +101,8 @@ class Results(Base):
 
     def test_no_answer_and_timeout_are_failures(self):
         def slow(script, timeout):
-            raise subprocess.TimeoutExpired("powershell", timeout)
+            self.assertIsNone(timeout)  # a change is never given up on halfway
+            raise subprocess.TimeoutExpired("powershell", 1)
         part = self.manager.partitions[1][0]
         for spawn in (lambda s, t: b"", slow):
             with mock.patch.object(backend, "_spawn_ps", spawn):
@@ -128,7 +132,7 @@ class Targets(Base):
     def test_destructive_changes_are_protected(self):
         m, d, p = self.manager, self.manager.disks[0], self.manager.partitions[0][0]
         for op in (lambda: m.delete_partition(p), lambda: m.format_partition(p), lambda: m.hide_partition(p),
-                   lambda: m.wipe_partition(p), lambda: m.wipe_disk(d), lambda: m.initialize_disk(d),
+                   lambda: m.wipe_partition(p), lambda: m.wipe_disk(d), lambda: m.wipe_disk(d, erase=False), lambda: m.initialize_disk(d),
                    lambda: m.set_offline(d), lambda: m.convert_partition_style(d, "MBR")):
             self.scripts.clear()
             op()
@@ -159,6 +163,112 @@ class Targets(Base):
         self.assertFalse({"C", "E", "F", "G", "Z"} & set(letters))
 
 
+    def test_wipe_overwrites_unless_told_otherwise(self):
+        m, d, p = self.manager, self.manager.disks[1], self.manager.partitions[1][0]
+        m.wipe_disk(d)
+        self.assertIn("ZeroOutEntireDisk = $true", self.scripts[-1])
+        m.wipe_disk(d, erase=False)
+        self.assertNotIn("ZeroOutEntireDisk", self.scripts[-1])
+        self.assertIn("can still be recovered", m.wipe_disk(d, erase=False).message)
+        m.wipe_partition(p)
+        body = self.scripts[-1]
+        self.assertLess(body.index("-Full"), body.index("Remove-Partition"))
+
+
+class Convert(Base):
+    def convert(self, before, after="NTFS", printed="", letter="E"):
+        answers = [reply(data=[{"fs": before[0], "label": before[1], "letter": letter}]),
+                   reply(data=[{"fs": after, "label": "", "letter": letter}])]
+        run = mock.Mock(return_value=printed)
+        with mock.patch.object(backend, "_spawn_ps", lambda s, t: answers.pop(0)), \
+                mock.patch.object(backend, "_run_convert", run):
+            return self.manager.convert_fat_to_ntfs(self.manager.partitions[1][0]), run
+
+    def test_label_question_is_answered(self):
+        result, run = self.convert(("FAT32", "KEEP ME"))
+        self.assertTrue(result.success)
+        self.assertEqual(run.call_args.args, ("E", b"KEEP ME\r\n" + b"N\r\n" * 5))
+        self.assertEqual(self.convert(("FAT32", ""))[1].call_args.args[1], b"N\r\n" * 5)
+
+    def test_result_comes_from_the_disk(self):
+        result, _ = self.convert(("FAT32", ""), after="FAT32", printed="Insufficient disk space\r\n")
+        self.assertFalse(result.success)
+        self.assertIn("Insufficient disk space", result.message)
+
+    def test_unsuitable_drives_are_refused_before_starting(self):
+        for case in (dict(before=("exFAT", "")), dict(before=("NTFS", "")), dict(before=("FAT32", ""), letter="X"),
+                     dict(before=("FAT32", "\u65e5\u672c"))):
+            result, run = self.convert(**case)
+            self.assertFalse(result.success)
+            run.assert_not_called()
+
+
+class FakeReader:
+    """Fails on chosen bytes, and like Windows never moves on by itself after an error."""
+
+    MAX_BYTES = 1 << 20
+    bad, code, on_read, closed = (), 23, None, 0
+
+    def __init__(self, path):
+        self.path = path
+
+    def read(self, offset, size):
+        if FakeReader.on_read:
+            FakeReader.on_read(offset)
+        return FakeReader.code if any(offset <= b < offset + size for b in FakeReader.bad) else 0
+
+    def close(self):
+        FakeReader.closed += 1
+
+
+class SurfaceTest(Base):
+    def run_test(self, bad=(), code=23, on_read=None, stop=None):
+        FakeReader.bad, FakeReader.code, FakeReader.on_read, FakeReader.closed = bad, code, on_read, 0
+        disk = DiskInfo(1, "USB", size=10 * MB + 512, unique_id="u1")
+        with mock.patch.object(backend, "DiskReader", FakeReader):
+            result = self.manager.surface_test(disk, stop=stop)
+        self.assertEqual(FakeReader.closed, 1)
+        return result
+
+    def test_counts_exact_bad_sectors(self):
+        self.assertEqual(self.run_test().output, "0")
+        self.assertEqual(self.run_test(bad=(3 * MB + 700,)).output, "1")
+        self.assertEqual(self.run_test(bad=(0, 5 * MB, 5 * MB + 512, 10 * MB)).output, "4")
+
+    def test_unplugged_disk_is_not_a_result(self):
+        result = self.run_test(bad=(4 * MB,), code=1167)
+        self.assertFalse(result.success)
+        self.assertIn("stopped responding", result.message)
+
+    def test_stop(self):
+        stop = threading.Event()
+        result = self.run_test(on_read=lambda offset: stop.set() if offset >= 5 * MB else None, stop=stop)
+        self.assertFalse(result.success)
+        self.assertIn("Stopped after", result.message)
+
+    def test_disk_that_cannot_be_opened(self):
+        with mock.patch.object(backend, "DiskReader", side_effect=PermissionError("no access")):
+            result = self.manager.surface_test(self.manager.disks[1])
+        self.assertFalse(result.success)
+        self.assertIn("no access", result.message)
+
+    def test_real_reader_on_an_ordinary_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "x.bin")
+            with open(path, "wb") as f:
+                f.write(bytes(range(256)) * 8)
+            reader = backend.DiskReader(path)
+            try:
+                self.assertEqual(reader.read(1024, 512), 0)
+                self.assertEqual(reader._buf.raw[:512], bytes(range(256)) * 2)
+                self.assertNotEqual(reader.read(1536, 1024), 0)  # runs past the end
+                self.assertEqual(reader.read(0, 512), 0)  # still fine after an error
+            finally:
+                reader.close()
+            with self.assertRaises(OSError):
+                backend.DiskReader(os.path.join(folder, "missing"))
+
+
 class Window(Base):
     def setUp(self):
         super().setUp()
@@ -182,6 +292,13 @@ class Window(Base):
     def show(self, snapshot, error=None):
         self.app._refresh_done(snapshot, error)
         self.root.update()
+
+    def settle(self, seconds=5):
+        end = time.time() + seconds
+        while self.app._busy and time.time() < end:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertIsNone(self.app._busy)
 
     def click_row(self, disk, part=-1):
         iid = next(k for k, v in self.app.table._items.items() if v == (disk, part))
@@ -228,37 +345,117 @@ class Window(Base):
     def test_delete_prompt_names_the_disk(self):
         self.click_row(1, 1)
         self.app._delete_partition()
+        self.settle()
         self.assertIn("Disk 1: USB-A", self.boxes[0][2])
         self.assertEqual(params_of(self.scripts[0])["disk"]["unique_id"], "u1")
 
-    def test_dialogs_send_the_right_values(self):
+    def test_dialogs_choose_but_do_not_run(self):
         m, part = self.manager, self.manager.partitions[1][0]
-        d = dialogs.FormatDialog(self.root, part, m)
-        d._ok()
-        self.assertTrue(d.result.success)
-        self.assertEqual(params_of(self.scripts[-1])["label"], "';calc;#")
-        with mock.patch.object(backend, "_logical_drive_letters", lambda: []):
-            d = dialogs.ChangeLetterDialog(self.root, part, m)
-        count = len(self.scripts)
-        d._ok()  # letter left as it was
-        self.assertEqual(len(self.scripts), count)
-        with mock.patch.object(backend, "_logical_drive_letters", lambda: []):
-            d = dialogs.ChangeLetterDialog(self.root, part, m)
-        d.letter_combo.set("Q:")
-        d._ok()
-        self.assertEqual(len(self.scripts), count + 1)
-        for make in (lambda: dialogs.CreatePartitionDialog(self.root, m.disks[3], m),
-                     lambda: dialogs.LabelDialog(self.root, part, m),
-                     lambda: dialogs.CheckFileSystemDialog(self.root, part, m),
-                     lambda: dialogs.InitializeDiskDialog(self.root, m.disks[3], m),
-                     lambda: dialogs.WipeDiskDialog(self.root, m.disks[1], m)):
-            count = len(self.scripts)
-            make()._ok()
-            self.assertEqual(len(self.scripts), count + 1)
-        with mock.patch.object(m, "get_resize_limits", return_value=(GB, 63 * GB)):
-            d = dialogs.ResizeDialog(self.root, part, m)
-        d._ok()
-        self.assertEqual(params_of(self.scripts[-1])["size"], 60 * GB)
+        letters = mock.patch.object(backend, "_logical_drive_letters", lambda: [])
+        letters.start()
+        self.addCleanup(letters.stop)
+
+        def ok(dialog, before=lambda d: None):
+            before(dialog)
+            self.assertGreaterEqual(dialog.winfo_height(), dialog.winfo_reqheight(), type(dialog).__name__)
+            dialog._ok()
+            self.assertEqual(self.scripts, [])
+            return dialog.result
+        d = ok(dialogs.FormatDialog(self.root, part, m))
+        self.assertTrue(d().success)
+        self.assertEqual(params_of(self.scripts.pop())["label"], "';calc;#")
+        self.assertIsNone(ok(dialogs.ChangeLetterDialog(self.root, part, m)))  # left as it was
+        ok(dialogs.ChangeLetterDialog(self.root, part, m), lambda d: d.letter_combo.set("Q:"))()
+        self.assertEqual(params_of(self.scripts.pop())["letter"], "Q")
+        for dialog in (dialogs.CreatePartitionDialog(self.root, m.disks[3], m), dialogs.LabelDialog(self.root, part, m),
+                       dialogs.CheckFileSystemDialog(self.root, part, m),
+                       dialogs.InitializeDiskDialog(self.root, m.disks[3], m)):
+            ok(dialog)()
+            self.assertTrue(self.scripts.pop())
+        self.assertIs(ok(dialogs.ConvertFatToNtfsDialog(self.root, part, m)).func.__func__,
+                      DiskManager.convert_fat_to_ntfs)
+        ok(dialogs.WipeDiskDialog(self.root, m.disks[1], m))()
+        self.assertIn("ZeroOutEntireDisk", self.scripts.pop())
+        ok(dialogs.WipeDiskDialog(self.root, m.disks[1], m), lambda d: d.erase_var.set(False))()
+        self.assertNotIn("ZeroOutEntireDisk", self.scripts.pop())
+        ok(dialogs.ResizeDialog(self.root, part, m, (GB, 63 * GB)))()
+        self.assertEqual(params_of(self.scripts.pop())["size"], 60 * GB)
+
+    def test_window_stays_alive_and_blocks_other_changes(self):
+        release, started = threading.Event(), []
+
+        def slow(script, timeout):
+            started.append(script)
+            release.wait(10)
+            return reply()
+        with mock.patch.object(backend, "_spawn_ps", slow):
+            self.click_row(1, 1)
+            self.app._set_active()
+            ticks = []
+            self.root.after(20, lambda: ticks.append(1))
+            end = time.time() + 0.4
+            while time.time() < end:
+                self.root.update()
+            self.assertTrue(ticks and self.app._busy)
+            self.boxes.clear()
+            self.app._delete_partition()
+            self.app._wipe_disk()
+            self.assertEqual([b[1] for b in self.boxes], ["Please wait"] * 2)
+            self.app._run("Other", lambda: self.fail("ran while busy"))
+            self.boxes.clear()
+            with mock.patch.object(self.root, "quit") as quit_:
+                self.app._exit()
+            self.assertEqual(self.boxes[0][1], "Still running")
+            quit_.assert_called_once()
+            release.set()
+            self.settle()
+        self.assertEqual(len(started), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_result_stays_visible_after_the_refresh(self):
+        self.click_row(1, 1)
+        self.app._set_active()
+        self.settle()
+        self.show(make_disks())
+        self.assertIn("Partition set as active", self.app.status_label.cget("text"))
+
+    def test_resize_stops_when_limits_are_unknown(self):
+        self.click_row(1, 1)
+        self.app._resize_partition()  # the fake gives no answer
+        self.settle()
+        self.assertEqual(self.boxes[-1][:2], ("showerror", "Resize"))
+
+    def test_surface_window(self):
+        def run(result):
+            with mock.patch.object(self.manager, "surface_test", return_value=result):
+                self.app.manager = self.manager
+                window = dialogs.SurfaceTestDialog(self.root, self.manager.disks[1], self.manager, self.app._set_busy)
+                window._start()
+                self.settle()
+            text = window.status_label.cget("text"), window.status_label.cget("fg")
+            window._close()
+            return text
+        self.assertEqual(run(backend.OperationResult(True, "fine", "0")), ("fine", dialogs.C["neon_cyan"]))
+        self.assertEqual(run(backend.OperationResult(True, "Bad sectors: 3", "3"))[1], dialogs.FG_DANGER)
+        self.assertEqual(run(backend.OperationResult(False, "cannot open"))[1], dialogs.FG_DANGER)
+
+    def test_surface_window_stops_on_close_and_waits_its_turn(self):
+        def until_stopped(disk, callback=None, stop=None):
+            callback(1, 10, 0)
+            stop.wait(10)
+            return backend.OperationResult(False, "Stopped")
+        with mock.patch.object(self.manager, "surface_test", until_stopped):
+            first = dialogs.SurfaceTestDialog(self.root, self.manager.disks[1], self.manager, self.app._set_busy)
+            second = dialogs.SurfaceTestDialog(self.root, self.manager.disks[2], self.manager, self.app._set_busy)
+            first._start()
+            second._start()
+            self.assertTrue(first._running and self.app._busy)
+            self.assertFalse(second._running)
+            first._close()
+            self.settle()
+            self.root.update()
+            self.assertFalse(first.winfo_exists())
+        self.assertEqual(self.errors, [])
 
 
 class RealPowerShellRunner(unittest.TestCase):
@@ -322,7 +519,8 @@ class RealPowerShellSyntax(Base):
         """Parses the scripts as text. None of them is run."""
         for op in self.every_change():
             op()
-        self.manager.get_resize_limits(self.manager.partitions[1][0])
+        with self.assertRaises(backend.PsError):  # the fake gives no limits
+            self.manager.get_resize_limits(self.manager.partitions[1][0])
         checker = r"""
 foreach ($b64 in $P.scripts) {
     $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)); $t = $null; $e = $null

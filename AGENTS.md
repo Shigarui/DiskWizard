@@ -51,6 +51,7 @@ section below overrides this block only under a heading "Project override" that 
 - Every change acts on the object returned by `Get-CheckedDisk` or `Get-CheckedPartition`. They stop if the disk or partition
   is no longer the one the user saw. Pass `protect=True` for anything that could stop Windows from starting.
 - Success is reported only when PowerShell returns a result with no error. No answer means "unknown", never success.
+- Changes start through `_run` in `app.py`: in the background, one at a time, and with no time limit.
 - Clone stays off (`CLONE_ENABLED`) until it locks the target, fails on a partial copy and passes on virtual disks.
 
 ## Layout

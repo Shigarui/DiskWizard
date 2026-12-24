@@ -10,6 +10,7 @@ import re
 import os
 import sys
 import string
+import threading
 import ctypes
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple, Callable
@@ -85,7 +86,7 @@ def _build_script(body: str, params: Optional[dict] = None) -> str:
     return _PS_PRELUDE.replace("@PARAMS@", data) + _PS_WRAPPER.replace("@BODY@", "\n" + body + "\n")
 
 
-def _spawn_ps(script: str, timeout: int) -> bytes:
+def _spawn_ps(script: str, timeout: Optional[int]) -> bytes:
     """The only place PowerShell is started. Tests replace it."""
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return subprocess.run(
@@ -95,8 +96,12 @@ def _spawn_ps(script: str, timeout: int) -> bytes:
     ).stdout
 
 
-def _run_ps(body: str, params: Optional[dict] = None, timeout: int = 120) -> list:
-    """Run a script and return its output objects. Raises PsError on any failure."""
+def _run_ps(body: str, params: Optional[dict] = None, timeout: Optional[int] = 120) -> list:
+    """Run a script and return its output objects. Raises PsError on any failure.
+
+    timeout=None waits as long as it takes. Use it for changes: giving up on one halfway
+    leaves the disk in an unknown state.
+    """
     try:
         out = _spawn_ps(_build_script(body, params), timeout)
     except subprocess.TimeoutExpired:
@@ -118,6 +123,7 @@ def _run_ps(body: str, params: Optional[dict] = None, timeout: int = 120) -> lis
 CLONE_ENABLED = False
 CLONE_OFF_MESSAGE = "Clone is turned off because it can damage the target disk. Nothing was changed."
 
+CONVERTIBLE = ("FAT", "FAT32")
 FILE_SYSTEMS = ("NTFS", "FAT32", "exFAT")
 
 
@@ -130,8 +136,52 @@ def _valid_letter(letter: str) -> bool:
     return len(letter) == 1 and letter in string.ascii_uppercase
 
 
-def _run_cmd(args: list, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def _run_convert(letter: str, answers: bytes) -> str:
+    """Run convert.exe with its questions already answered, and return what it printed."""
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "convert.exe")
+    result = subprocess.run([exe, f"{letter}:", "/fs:ntfs", "/nosecurity", "/x"],
+                            input=answers, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return result.stdout.decode("oem", "replace")
+
+
+# Windows errors that mean the disk itself is gone, so testing on would be pointless.
+_DISK_GONE = {2, 6, 21, 55, 433, 1110, 1112, 1117, 1167}
+
+
+class DiskReader:
+    """Read-only access to a whole disk. Tests replace it with a fake."""
+
+    MAX_BYTES = 1 << 20
+
+    def __init__(self, path: str):
+        from ctypes import wintypes as w
+        k = self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype = w.HANDLE
+        k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+        k.SetFilePointerEx.argtypes = [w.HANDLE, ctypes.c_longlong, w.LPVOID, w.DWORD]
+        k.ReadFile.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD), w.LPVOID]
+        k.CloseHandle.argtypes = [w.HANDLE]
+        self._buf = ctypes.create_string_buffer(self.MAX_BYTES)
+        self._got = w.DWORD(0)
+        # GENERIC_READ, share read + write, OPEN_EXISTING
+        self._h = k.CreateFileW(path, 0x80000000, 0x3, None, 3, 0, None)
+        if self._h is None or self._h == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def read(self, offset: int, size: int) -> int:
+        """Return 0 if every byte could be read, else the Windows error code."""
+        if not self._k.SetFilePointerEx(self._h, offset, None, 0):
+            return ctypes.get_last_error() or 1
+        if not self._k.ReadFile(self._h, self._buf, size, ctypes.byref(self._got), None):
+            return ctypes.get_last_error() or 1
+        return 0 if self._got.value == size else 38  # ERROR_HANDLE_EOF
+
+    def close(self):
+        self._k.CloseHandle(self._h)
+
+
+class _TestStopped(Exception):
+    pass
 
 
 def format_size(b: int, decimal: int = 2) -> str:
@@ -571,15 +621,15 @@ Resize-Partition -InputObject $pt -Size ([uint64]$P.size) | Out-Null
         return self._exec(body, "Partition resized successfully", part=part, size=new_size_bytes)
 
     def get_resize_limits(self, part: PartitionInfo) -> Tuple[int, int]:
+        """Smallest and largest size. Raises PsError if Windows can't say."""
         body = """
 $s = Get-PartitionSupportedSize -InputObject (Get-CheckedPartition)
 [PSCustomObject]@{ SizeMin = [long]$s.SizeMin; SizeMax = [long]$s.SizeMax }
 """
-        try:
-            data = _run_ps(body, _target(part=part))[0]
-            return (int(data["SizeMin"]), int(data["SizeMax"]))
-        except (PsError, LookupError, TypeError):
-            return (0, 0)
+        data = _run_ps(body, _target(part=part), timeout=600)
+        if not data or not data[0].get("SizeMax"):
+            raise PsError("Windows gave no size limits for this partition.")
+        return (int(data[0]["SizeMin"]), int(data[0]["SizeMax"]))
 
     def assign_letter(self, part: PartitionInfo, letter: str) -> OperationResult:
         """Set or change the letter in one step, so a failure leaves the old one in place."""
@@ -637,16 +687,37 @@ Set-Partition -InputObject $pt @a | Out-Null
         return self._exec(body, "Disk set online", disk=disk)
 
     def convert_fat_to_ntfs(self, part: PartitionInfo) -> OperationResult:
-        check = self._exec("Get-CheckedPartition | Out-Null", "", part=part, protect=True)
-        if not check.success:
-            return check
-        result = _run_cmd(["convert", f"{part.drive_letter}:", "/fs:ntfs", "/nosecurity", "/x"], timeout=600)
-        ok = result.returncode == 0
-        return OperationResult(
-            success=ok,
-            message="Converted to NTFS successfully" if ok else "Conversion failed",
-            output=result.stdout + result.stderr,
-        )
+        look = """
+$v = Get-Volume -Partition (Get-CheckedPartition)
+[PSCustomObject]@{ fs = [string]$v.FileSystem; label = [string]$v.FileSystemLabel; letter = [string]$v.DriveLetter }
+"""
+        try:
+            now = _run_ps(look, _target(part=part, protect=True))[0]
+        except (PsError, LookupError) as e:
+            return OperationResult(False, str(e))
+        if now["fs"].upper() not in CONVERTIBLE:
+            return OperationResult(False, f"Only FAT and FAT32 can be converted, not {now['fs'] or 'this partition'}.")
+        if not part.drive_letter or now["letter"].upper() != part.drive_letter.upper():
+            return OperationResult(False, "The drive letter has changed. Nothing was changed. Refresh and try again.")
+        # convert asks for the current label if there is one. Any other question (such as
+        # converting at the next restart) gets a No.
+        try:
+            label = (now["label"] + "\r\n").encode("oem") if now["label"] else b""
+        except UnicodeEncodeError:
+            return OperationResult(False, "Convert can't handle this volume label. Change it to plain letters first.")
+        try:
+            output = _run_convert(part.drive_letter, label + b"N\r\n" * 5)
+        except OSError as e:
+            return OperationResult(False, f"Could not start convert: {e}")
+        # Trust the disk, not the program's exit code.
+        try:
+            after = _run_ps(look, _target(part=part))[0]["fs"]
+        except (PsError, LookupError) as e:
+            return OperationResult(False, f"Convert finished, but the result could not be checked: {e}", output)
+        if after.upper() == "NTFS":
+            return OperationResult(True, "Converted to NTFS successfully", output)
+        said = " ".join([line.strip() for line in output.splitlines() if line.strip()][-3:])
+        return OperationResult(False, f"The drive was not converted. Windows said: {said or 'nothing'}", output)
 
     def check_filesystem(self, part: PartitionInfo, fix: bool = False) -> OperationResult:
         body = """
@@ -673,7 +744,7 @@ Initialize-Disk -InputObject $d -PartitionStyle $P.style -Confirm:$false | Out-N
 $d = Get-CheckedDisk
 Clear-Disk -InputObject $d -RemoveData -RemoveOEM -Confirm:$false | Out-Null
 """
-        return self._exec(body, "Disk cleared", disk=disk, protect=True)
+        return self._exec(body, "All partitions removed. The old files can still be recovered.", disk=disk, protect=True)
 
     def convert_partition_style(self, disk: DiskInfo, new_style: str) -> OperationResult:
         if new_style not in ("GPT", "MBR"):
@@ -682,58 +753,76 @@ Clear-Disk -InputObject $d -RemoveData -RemoveOEM -Confirm:$false | Out-Null
         return self._exec(body, f"Disk converted to {new_style}", disk=disk, protect=True, style=new_style)
 
     def wipe_partition(self, part: PartitionInfo) -> OperationResult:
-        return self.delete_partition(part)
+        """Overwrite the whole partition (a full format does that), then delete it."""
+        body = """
+$pt = Get-CheckedPartition
+Format-Volume -Partition $pt -FileSystem NTFS -Full -Confirm:$false -Force | Out-Null
+try { Remove-Partition -InputObject $pt -Confirm:$false | Out-Null }
+catch { throw "The files were erased, but the partition could not be deleted: $($_.Exception.Message)" }
+"""
+        return self._exec(body, "Partition erased and deleted", part=part, protect=True)
 
-    def wipe_disk(self, disk: DiskInfo) -> OperationResult:
-        return self.clear_disk(disk)
+    def erase_disk(self, disk: DiskInfo) -> OperationResult:
+        """Overwrite every sector with zeros, using Windows' own erase."""
+        body = """
+$d = Get-CheckedDisk
+$r = Invoke-CimMethod -InputObject $d -MethodName Clear -Arguments @{
+    RemoveData = $true; RemoveOEM = $true; ZeroOutEntireDisk = $true; RunAsJob = $false }
+if ($r.ReturnValue -ne 0) { throw "Windows could not erase the disk (code $($r.ReturnValue)). Treat it as not erased." }
+"""
+        return self._exec(body, "Every sector of the disk was overwritten", disk=disk, protect=True)
+
+    def wipe_disk(self, disk: DiskInfo, erase: bool = True) -> OperationResult:
+        return self.erase_disk(disk) if erase else self.clear_disk(disk)
 
     def explore(self, drive_letter: str):
         os.startfile(f"{drive_letter}:\\")
 
-    def surface_test(self, disk_number: int,
-                     callback: Optional[Callable[[int, int, int], None]] = None) -> OperationResult:
-        disk = self.get_disk(disk_number)
-        if not disk:
-            return OperationResult(False, "Disk not found")
-
-        sector_size = disk.logical_sector_size
-        total_sectors = disk.size // sector_size
-        chunk_sectors = 256
-        chunk_bytes = chunk_sectors * sector_size
-        bad_sectors = 0
-        tested = 0
-
+    def surface_test(self, disk: DiskInfo,
+                     callback: Optional[Callable[[int, int, int], None]] = None,
+                     stop: Optional[threading.Event] = None) -> OperationResult:
+        """Read every sector. Success means the whole disk was tested, not that it is healthy."""
+        stop = stop or threading.Event()
+        tested = bad = 0
+        reader = None
         try:
-            handle = ctypes.windll.kernel32.CreateFileW(
-                f"\\\\.\\PhysicalDrive{disk_number}",
-                0x80000000,  # GENERIC_READ
-                0x3,  # FILE_SHARE_READ | FILE_SHARE_WRITE
-                None, 3, 0, None,  # OPEN_EXISTING
-            )
-            if handle == -1 or handle == 0xFFFFFFFFFFFFFFFF:
-                return OperationResult(False, f"Cannot open disk {disk_number}")
+            _run_ps("Get-CheckedDisk | Out-Null", _target(disk))
+            sector = disk.logical_sector_size
+            total = disk.size // sector
+            if not total:
+                return OperationResult(False, "The disk reports no size, so there is nothing to test.")
+            reader = DiskReader(f"\\\\.\\PhysicalDrive{disk.number}")
 
-            buf = ctypes.create_string_buffer(chunk_bytes)
-            bytes_read = ctypes.c_ulong(0)
+            def count_bad(first: int, count: int) -> int:
+                """Halve a failing range until the exact bad sectors are known."""
+                if stop.is_set():
+                    raise _TestStopped
+                error = reader.read(first * sector, count * sector)
+                if not error:
+                    return 0
+                if error in _DISK_GONE:
+                    raise OSError(f"the disk stopped responding (Windows error {error})")
+                if count == 1:
+                    return 1
+                half = count // 2
+                return count_bad(first, half) + count_bad(first + half, count - half)
 
-            for offset in range(0, total_sectors, chunk_sectors):
-                remaining = min(chunk_sectors, total_sectors - offset)
-                read_bytes = remaining * sector_size
-                ok = ctypes.windll.kernel32.ReadFile(
-                    handle, buf, read_bytes, ctypes.byref(bytes_read), None
-                )
-                if not ok:
-                    bad_sectors += remaining
-                tested += remaining
+            chunk = DiskReader.MAX_BYTES // sector
+            while tested < total:
+                count = min(chunk, total - tested)
+                bad += count_bad(tested, count)
+                tested += count
                 if callback:
-                    callback(tested, total_sectors, bad_sectors)
-
-            ctypes.windll.kernel32.CloseHandle(handle)
-        except Exception as e:
-            return OperationResult(False, f"Surface test error: {e}")
-
-        msg = f"Surface test complete: {tested} sectors tested, {bad_sectors} bad sectors found"
-        return OperationResult(True, msg)
+                    callback(tested, total, bad)
+        except _TestStopped:
+            return OperationResult(False, f"Stopped after {tested * 100 / total:.1f}%. "
+                                          f"Bad sectors found so far: {bad:,}")
+        except (PsError, OSError) as e:
+            return OperationResult(False, f"The test could not finish: {e}")
+        finally:
+            if reader:
+                reader.close()
+        return OperationResult(True, f"Whole disk tested. Bad sectors: {bad:,}", str(bad))
 
     def clone_disk(self, source_disk: int, target_disk: int,
                    callback: Optional[Callable[[int, int], None]] = None) -> OperationResult:
@@ -792,7 +881,7 @@ Clear-Disk -InputObject $d -RemoveData -RemoveOEM -Confirm:$false | Out-Null
               part: Optional[PartitionInfo] = None, protect: bool = False, **values) -> OperationResult:
         """Run one change. Success means PowerShell finished without any error."""
         try:
-            data = _run_ps(body, {**values, **_target(disk, part, protect)})
+            data = _run_ps(body, {**values, **_target(disk, part, protect)}, timeout=None)
         except PsError as e:
             return OperationResult(False, str(e), str(e))
         return OperationResult(True, success_msg, str(data[0]) if data else "")
