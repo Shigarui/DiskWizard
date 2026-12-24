@@ -1,7 +1,7 @@
 # DiskWizard - Handoff
 
 ## Current state
-- **Version 0.4.0 (2026-12-23).** Every disk command except Clone (off) and Check File System's "fix errors" mode passed on
+- **Version 0.4.1 (2026-12-23).** Every disk command except Clone (off) and Check File System's "fix errors" mode passed on
   virtual disks in 0.3.1; the commands haven't changed since. **Not tried on a physical disk yet**, so start with a USB stick
   that holds nothing important.
 - Full review of the first version: `diskwizard-20261223-161243-review.md` in Biggby's `4. Reviews`. IDs below refer to it.
@@ -34,15 +34,19 @@
   - DEF-16: the map shows every partition and gap in disk order. Small ones get a minimum width, so widths aren't exactly to
     scale. Logical drives replace their extended partition, and free space no longer counts them twice.
   - EFF-01: one PowerShell start per refresh. Median of 4 runs: 2.3 s, was 6.4 s, with the same result.
-- Tests: 39 normal tests pass. `tests/run_virtual_disk_check.ps1`: 13 of 13 passed on 0.3.1 (about 22 minutes, needs
-  administrator rights). On 0.4.0 only the MBR and blank-disk tests were rerun; both pass. It locks itself to its own
-  image files, and checks that no other disk changed.
+- Fixed in 0.4.1:
+  - DEF-17: Create offers the largest single gap, not the sum, and explains a blank or full disk. Resize always enforces
+    Windows' limits, and no longer says "Move".
+  - DEF-18: Explore reports what happened. Explore, Change Label and Check File System explain a missing drive letter.
+  - CON-01: the Wizard and View menus and unused code are removed. The switched-off Clone code stays until Clone is redone.
+- Tests: 44 normal tests pass. `tests/run_virtual_disk_check.ps1` now has 14 tests (over 20 minutes, needs administrator
+  rights). 13 passed on 0.3.1. Rerun since: MBR and blank disk on 0.4.0; the new Create test and Resize on 0.4.1. All pass.
+  It locks itself to its own image files, and checks that no other disk changed.
 
 ## Next steps
 1. Try a spare USB stick: Format, Wipe Partition, Wipe Disk, Surface Test. Not covered by the virtual disks: changes over
    2 minutes, SSDs, 4K-sector disks, unplugging during a change, Check File System's "fix errors" mode, and the window itself run as administrator.
-2. DEF-17 (Create adds up separate gaps; "Move" can't move), DEF-18 (Explore error), CON-01 (unused menus and code).
-3. Clone (DEF-02, RISK-04) comes last. Extend the virtual-disk test before turning it on.
+2. Clone (DEF-02, RISK-04) is the only review item left. Extend the virtual-disk test before turning it on.
 
 ## Open issues
 - A running change can't be cancelled, and there is no percentage: Windows' commands don't report one here.
@@ -61,3 +65,4 @@
 - **2026-12-23 (second batch)**: Background worker, Convert, Surface Test and Wipe (0.3.0).
 - **2026-12-23 (third batch)**: Virtual-disk test, and the three problems it found (0.3.1).
 - **2026-12-23 (fourth batch)**: Removed Apply/Undo/Pending, redrew the disk map, faster refresh (0.4.0).
+- **2026-12-23 (fifth batch)**: Create, Resize and Explore fixed, dead menus and code removed (0.4.1).

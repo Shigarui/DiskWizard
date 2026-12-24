@@ -138,15 +138,6 @@ class DiskWizardApp:
         general.add_command(label="Exit", command=self._exit, accelerator="Alt+F4")
         menubar.add_cascade(label="General", menu=general)
 
-        view = tk.Menu(menubar, tearoff=0, **menu_cfg)
-        self._show_sidebar_var = tk.BooleanVar(value=True)
-        view.add_checkbutton(label="Action Panel", variable=self._show_sidebar_var,
-                             command=self._toggle_sidebar)
-        self._show_diskmap_var = tk.BooleanVar(value=True)
-        view.add_checkbutton(label="Disk Map", variable=self._show_diskmap_var,
-                             command=self._toggle_diskmap)
-        menubar.add_cascade(label="View", menu=view)
-
         disk_menu = tk.Menu(menubar, tearoff=0, **menu_cfg)
         disk_menu.add_command(label="Initialize Disk", command=self._init_disk)
         disk_menu.add_command(label="Disk Properties", command=self._disk_properties)
@@ -169,7 +160,7 @@ class DiskWizardApp:
         part_menu.add_separator()
 
         modify = tk.Menu(part_menu, tearoff=0, **menu_cfg)
-        modify.add_command(label="Move/Resize", command=self._resize_partition)
+        modify.add_command(label="Resize", command=self._resize_partition)
         modify.add_command(label="Change Drive Letter", command=self._change_letter)
         modify.add_command(label="Change Label", command=self._change_label)
         modify.add_command(label="Set Active", command=self._set_active)
@@ -187,11 +178,6 @@ class DiskWizardApp:
         part_menu.add_separator()
         part_menu.add_command(label="Properties", command=self._partition_properties)
         menubar.add_cascade(label="Partition", menu=part_menu)
-
-        wizard = tk.Menu(menubar, tearoff=0, **menu_cfg)
-        wizard.add_command(label="Partition Recovery Wizard", command=self._not_impl)
-        wizard.add_command(label="Migrate OS Wizard", command=self._not_impl)
-        menubar.add_cascade(label="Wizard", menu=wizard)
 
         help_menu = tk.Menu(menubar, tearoff=0, **menu_cfg)
         help_menu.add_command(label="About DiskWizard", command=self._about)
@@ -299,7 +285,7 @@ class DiskWizardApp:
         self.sidebar.add_action(part, "Create", self._create_partition, "+")
         self.sidebar.add_action(part, "Delete", self._delete_partition, "-")
         self.sidebar.add_action(part, "Format", self._format_partition, "#")
-        self.sidebar.add_action(part, "Move/Resize", self._resize_partition, "<>")
+        self.sidebar.add_action(part, "Resize", self._resize_partition, "<>")
         self.sidebar.add_action(part, "Change Letter", self._change_letter, "A:")
         self.sidebar.add_action(part, "Change Label", self._change_label, "~")
         self.sidebar.add_action(part, "Explore", self._explore_partition, ">>")
@@ -412,15 +398,12 @@ class DiskWizardApp:
     def _update_views(self):
         disks = self.manager.disks
         parts = self.manager.partitions
-        unalloc = {}
-        for d in disks:
-            unalloc[d.number] = self.manager.get_unallocated_regions(d.number)
 
         # Keep the selection only if the same disk and partition are still there.
         keep = (self.selected_disk, self.selected_partition)
         if self._identity(*keep) != self._selected_identity:
             keep = (-1, -1)
-        self.disk_map.set_data(disks, parts, unalloc)
+        self.disk_map.set_data(disks, parts)
         self.table.set_data(disks, parts)
         self._select(*keep)
         if not self._busy:
@@ -468,6 +451,14 @@ class DiskWizardApp:
             messagebox.showinfo("No Selection", "Select a partition first.")
         return part
 
+    def _get_lettered_partition(self) -> Optional[PartitionInfo]:
+        part = self._get_selected_partition()
+        if part and not part.drive_letter:
+            messagebox.showinfo("No drive letter", "This partition has no drive letter. "
+                                "Use Change Letter to give it one first.")
+            return None
+        return part
+
     def _get_selected_disk(self) -> Optional[DiskInfo]:
         if self._blocked():
             return None
@@ -481,6 +472,13 @@ class DiskWizardApp:
     def _create_partition(self):
         disk = self._get_selected_disk()
         if not disk:
+            return
+        if disk.partition_style == "RAW":
+            messagebox.showinfo("Create Partition", f"Disk {disk.number} isn't initialized yet. "
+                                "Use Disk > Initialize Disk first.")
+            return
+        if not self.manager.largest_gap(disk.number):
+            messagebox.showinfo("Create Partition", f"Disk {disk.number} has no free space for a partition.")
             return
         dlg = CreatePartitionDialog(self.root, disk, self.manager)
         self.root.wait_window(dlg)
@@ -534,7 +532,7 @@ class DiskWizardApp:
             self._run("Change Letter", dlg.result)
 
     def _change_label(self):
-        part = self._get_selected_partition()
+        part = self._get_lettered_partition()
         if not part:
             return
         dlg = LabelDialog(self.root, part, self.manager)
@@ -567,10 +565,10 @@ class DiskWizardApp:
         self._run("Unhide", partial(self.manager.unhide_partition, part))
 
     def _explore_partition(self):
-        part = self._get_selected_partition()
+        part = self._get_lettered_partition()
         if not part:
             return
-        result = self.manager.explore(part.drive_letter)
+        result = self.manager.explore(part)
         if not result.success:
             messagebox.showwarning("Explore", result.message)
 
@@ -671,11 +669,8 @@ class DiskWizardApp:
     # ── file system operations ──
 
     def _check_fs(self):
-        part = self._get_selected_partition()
+        part = self._get_lettered_partition()
         if not part:
-            return
-        if not part.drive_letter:
-            messagebox.showinfo("Info", "Partition has no drive letter assigned.")
             return
         dlg = CheckFileSystemDialog(self.root, part, self.manager)
         self.root.wait_window(dlg)
@@ -694,21 +689,12 @@ class DiskWizardApp:
         if dlg.result:
             self._run("Convert FAT>NTFS", dlg.result)
 
-    def _toggle_sidebar(self):
-        pass
-
-    def _toggle_diskmap(self):
-        pass
-
     def _show_op_result(self, name, result):
         self._last_result = f"{name}: {result.message if result.success else 'failed'}"
         self._set_status(self._last_result)
         if not result.success:
             messagebox.showerror(name, f"Failed: {result.message}")
         self._refresh()
-
-    def _not_impl(self):
-        messagebox.showinfo("Coming Soon", "This feature is not yet implemented.")
 
     def _about(self):
         messagebox.showinfo(
@@ -717,7 +703,7 @@ class DiskWizardApp:
             "A standalone disk partition management tool.\n\n"
             "Features:\n"
             "  Create, delete, format partitions\n"
-            "  Resize and move partitions\n"
+            "  Resize partitions\n"
             "  Change drive letters and labels\n"
             "  Convert FAT32 to NTFS (preserving files)\n"
             "  Surface tests\n"

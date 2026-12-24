@@ -8,7 +8,7 @@ from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, FILE_
 from widgets import COLORS, draw_glass_corner
 import threading
 from functools import partial
-from typing import Optional, List, Callable
+from typing import List, Callable
 
 C = COLORS
 BG = C["bg_card"]
@@ -19,7 +19,6 @@ FG_WARN = C["neon_orange"]
 FG_DANGER = C["neon_pink"]
 FONT = ("Consolas", 9)
 FONT_BOLD = ("Consolas", 10, "bold")
-FONT_SM = ("Consolas", 8)
 
 
 class BaseDialog(tk.Toplevel):
@@ -203,8 +202,7 @@ class CreatePartitionDialog(BaseDialog):
         self.disk = disk
         self.manager = manager
         self.available_letters = manager.get_available_letters()
-        unalloc = manager.get_unallocated_regions(disk.number)
-        self.max_size = sum(size for _, size in unalloc) if unalloc else disk.unallocated
+        self.max_size = manager.largest_gap(disk.number)
         super().__init__(parent, "Create Partition", 450, 380)
 
     def build(self):
@@ -214,7 +212,7 @@ class CreatePartitionDialog(BaseDialog):
                  bg=BG, fg=FG_ACCENT, font=FONT_BOLD).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
-        tk.Label(self.body_frame, text=f"Available space: {format_size(self.max_size)}",
+        tk.Label(self.body_frame, text=f"Largest free space: {format_size(self.max_size)}",
                  bg=BG, fg=FG_DIM, font=FONT).grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
@@ -258,6 +256,10 @@ class CreatePartitionDialog(BaseDialog):
             except ValueError:
                 messagebox.showerror("Error", "Please enter a valid size in MB.", parent=self)
                 return False
+            if size_mb * 1024 * 1024 > self.max_size:
+                messagebox.showerror("Error", f"The largest free space is {format_size(self.max_size)} "
+                                     f"({self.max_size // (1024 * 1024)} MB).", parent=self)
+                return False
         return True
 
     def apply(self):
@@ -284,7 +286,7 @@ class ResizeDialog(BaseDialog):
         self.partition = partition
         self.manager = manager
         self.min_size, self.max_size = limits
-        super().__init__(parent, "Move/Resize Partition", 480, 320)
+        super().__init__(parent, "Resize Partition", 480, 320)
 
     def build(self):
         self.body_frame.columnconfigure(1, weight=1)
@@ -306,15 +308,13 @@ class ResizeDialog(BaseDialog):
         self.size_entry = self.add_entry(row=3)
         self.size_entry.insert(0, str(self.partition.size // (1024 * 1024)))
 
-        if self.max_size > 0:
-            self.add_label("", row=4)
-            self.slider = ttk.Scale(
-                self.body_frame, from_=self.min_size // (1024 * 1024),
-                to=self.max_size // (1024 * 1024),
-                orient="horizontal", command=self._on_slide
-            )
-            self.slider.set(self.partition.size // (1024 * 1024))
-            self.slider.grid(row=5, column=0, columnspan=2, sticky="ew", pady=8, padx=4)
+        self.slider = ttk.Scale(
+            self.body_frame, from_=-(-self.min_size // (1024 * 1024)),
+            to=self.max_size // (1024 * 1024),
+            orient="horizontal", command=self._on_slide
+        )
+        self.slider.set(self.partition.size // (1024 * 1024))
+        self.slider.grid(row=4, column=0, columnspan=2, sticky="ew", pady=8, padx=4)
 
     def _on_slide(self, val):
         self.size_entry.delete(0, "end")
@@ -324,12 +324,12 @@ class ResizeDialog(BaseDialog):
         try:
             size_mb = int(self.size_entry.get())
             size_bytes = size_mb * 1024 * 1024
-            if self.min_size > 0 and size_bytes < self.min_size:
+            if size_bytes < self.min_size:
                 messagebox.showerror("Error",
                                      f"Size cannot be less than {format_size(self.min_size)}",
                                      parent=self)
                 return False
-            if self.max_size > 0 and size_bytes > self.max_size:
+            if size_bytes > self.max_size:
                 messagebox.showerror("Error",
                                      f"Size cannot exceed {format_size(self.max_size)}",
                                      parent=self)
@@ -397,9 +397,6 @@ class LabelDialog(BaseDialog):
         self.label_entry = self.add_entry(row=1)
         if self.partition.file_system_label:
             self.label_entry.insert(0, self.partition.file_system_label)
-
-    def validate(self):
-        return bool(self.partition.drive_letter)
 
     def apply(self):
         self.result = partial(

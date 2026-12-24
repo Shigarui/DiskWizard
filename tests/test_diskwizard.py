@@ -209,6 +209,32 @@ class DiskMap(unittest.TestCase):
         self.assertEqual(widgets.segment_widths([], 100, 50), [])
 
 
+class FreeSpace(Base):
+    def test_largest_gap_not_the_sum(self):
+        m = DiskManager()
+        for style, tail in (("MBR", 0), ("GPT", MB)):  # GPT keeps its spare table at the end
+            m.disks = [DiskInfo(1, size=60 * GB, partition_style=style)]
+            m.partitions = {1: [PartitionInfo(1, 1, size=10 * GB - MB, offset=MB),
+                                PartitionInfo(1, 2, size=20 * GB, offset=20 * GB)]}
+            self.assertEqual(m.get_unallocated_regions(1), [(10 * GB, 10 * GB), (40 * GB, 20 * GB - tail)])
+            self.assertEqual(m.largest_gap(1), 20 * GB - tail)
+        m.partitions[1][1].size += 512  # the next partition starts on a whole MB
+        self.assertEqual(m.largest_gap(1), 20 * GB - 2 * MB)
+        self.assertEqual(m.largest_gap(9), 0)
+
+    def test_explore_always_answers(self):
+        part = self.manager.partitions[1][0]
+        with mock.patch.object(backend.os, "startfile") as start:
+            self.assertTrue(self.manager.explore(part).success)
+            start.assert_called_once_with("E:\\")
+            start.side_effect = OSError(2, "not found")
+            self.assertIn("not found", self.manager.explore(part).message)
+            start.reset_mock()
+            part.drive_letter = ""
+            self.assertFalse(self.manager.explore(part).success)
+            start.assert_not_called()
+
+
 class Refresh(Base):
     def test_one_powershell_start_reads_everything(self):
         data = {"disks": [{"Number": 1, "SizeBytes": 5, "PartitionStyle": "MBR"}, {"Number": 0, "UniqueId": "u"}],
@@ -390,7 +416,48 @@ class Window(Base):
             self.assertTrue(all(t[0] >= x1 and t[2] <= x2 for t in inside), inside)
             self.assertTrue(all(a[3] <= b[1] + 2 for a, b in zip(inside, inside[1:])), inside)
 
-    def test_no_controls_promise_an_undo(self):
+    def test_create_offers_only_what_fits(self):
+        snapshot = make_disks()
+        snapshot[1][1].append(PartitionInfo(1, 2, size=GB, offset=62 * GB))
+        self.show(snapshot)
+        dialog = dialogs.CreatePartitionDialog(self.root, self.app.manager.disks[1], self.app.manager)
+        biggest = 2 * GB - MB
+        self.assertEqual((dialog.max_size, self.app.manager.largest_gap(1)), (biggest, biggest))
+        dialog.use_max_var.set(False)
+        dialog._toggle_size()
+        for size, allowed in ((biggest // MB + 1, False), (biggest // MB, True)):
+            dialog.size_entry.delete(0, "end")
+            dialog.size_entry.insert(0, str(size))
+            self.assertEqual(dialog.validate(), allowed)
+        dialog.destroy()
+        with mock.patch.object(app, "CreatePartitionDialog", side_effect=AssertionError("must not open")):
+            self.click_row(3)
+            self.app._create_partition()
+            self.assertIn("Initialize", self.boxes[-1][2])
+            self.click_row(0)
+            self.app.manager.partitions[0][0].size = 512 * GB - 2 * MB
+            self.app._create_partition()
+            self.assertIn("no free space", self.boxes[-1][2])
+
+    def test_commands_explain_a_missing_letter(self):
+        self.click_row(1, 1)
+        self.app.manager.partitions[1][0].drive_letter = ""
+        with mock.patch.object(backend.os, "startfile") as start:
+            for command in (self.app._explore_partition, self.app._change_label, self.app._check_fs):
+                self.boxes.clear()
+                command()
+                self.assertIn("no drive letter", self.boxes[0][2])
+            start.assert_not_called()
+
+    def test_resize_checks_its_limits(self):
+        dialog = dialogs.ResizeDialog(self.root, self.manager.partitions[1][0], self.manager, (GB + 5, 63 * GB))
+        for size, allowed in ((1024, False), (1025, True), (63 * 1024, True), (63 * 1024 + 1, False), ("x", False)):
+            dialog.size_entry.delete(0, "end")
+            dialog.size_entry.insert(0, str(size))
+            self.assertEqual(dialog.validate(), allowed, size)
+        dialog.destroy()
+
+    def test_no_dead_controls(self):
         def texts(widget):
             for child in widget.winfo_children():
                 if isinstance(child, tk.Menu):
@@ -402,7 +469,7 @@ class Window(Base):
                 yield from texts(child)
         found = list(texts(self.root))
         self.assertIn("REFRESH", found)
-        self.assertFalse([t for t in found if re.search("apply|undo|discard|pending", t, re.I)])
+        self.assertFalse([t for t in found if re.search("apply|undo|discard|pending|move| wizard|action panel|disk map|clone", t, re.I)])
 
     def test_blank_disk_can_be_selected_in_both_views(self):
         self.click_row(3)

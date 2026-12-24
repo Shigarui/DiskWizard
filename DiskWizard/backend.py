@@ -202,21 +202,6 @@ def format_size(b: int, decimal: int = 2) -> str:
     return f"{b:.{decimal}f} EB"
 
 
-def parse_size_to_bytes(text: str) -> Optional[int]:
-    text = text.strip().upper()
-    multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-    for suffix, mult in sorted(multipliers.items(), key=lambda x: -len(x[0])):
-        if text.endswith(suffix):
-            try:
-                return int(float(text[: -len(suffix)].strip()) * mult)
-            except ValueError:
-                return None
-    try:
-        return int(text)
-    except ValueError:
-        return None
-
-
 GPT_TYPES = {
     "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}": "EFI System",
     "{e3c9e316-0b5c-4db8-817d-f92df00215ae}": "Microsoft Reserved",
@@ -573,17 +558,24 @@ class DiskManager:
         parts = self.partitions.get(disk_number, [])
         regions = []
         pos = 1048576  # 1MB alignment offset
+        # GPT keeps a spare copy of its table at the very end of the disk.
+        end = disk.size - 1048576 if disk.partition_style == "GPT" else disk.size
         for p in sorted(parts, key=lambda x: x.offset):
             if p.offset > pos:
                 gap = p.offset - pos
                 if gap > 1048576:
                     regions.append((pos, gap))
             pos = max(pos, p.offset + p.size)  # logical drives lie inside an extended partition
-        if pos < disk.size:
-            gap = disk.size - pos
+            pos = -(-pos // 1048576) * 1048576  # new partitions start on a whole MB
+        if pos < end:
+            gap = end - pos
             if gap > 1048576:
                 regions.append((pos, gap))
         return regions
+
+    def largest_gap(self, disk_number: int) -> int:
+        """The biggest partition that fits: one partition can't span separate gaps."""
+        return max((size for _, size in self.get_unallocated_regions(disk_number)), default=0)
 
     # --- Operations ---
     # Each script gets its values through $P (see _run_ps) and acts only on the
@@ -814,8 +806,14 @@ if ($r.ReturnValue -ne 0) { throw "Windows could not erase the disk (code $($r.R
     def wipe_disk(self, disk: DiskInfo, erase: bool = True) -> OperationResult:
         return self.erase_disk(disk) if erase else self.clear_disk(disk)
 
-    def explore(self, drive_letter: str):
-        os.startfile(f"{drive_letter}:\\")
+    def explore(self, part: PartitionInfo) -> OperationResult:
+        if not _valid_letter(part.drive_letter):
+            return OperationResult(False, "This partition has no drive letter. Give it one first.")
+        try:
+            os.startfile(f"{part.drive_letter}:\\")
+        except OSError as e:
+            return OperationResult(False, f"Windows could not open {part.drive_letter}: {e.strerror or e}")
+        return OperationResult(True, f"Opened {part.drive_letter}:")
 
     def surface_test(self, disk: DiskInfo,
                      callback: Optional[Callable[[int, int, int], None]] = None,

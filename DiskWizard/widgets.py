@@ -6,7 +6,7 @@ Neon glass cyber theme.
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
-from backend import format_size, DiskInfo, PartitionInfo, GPT_TYPES
+from backend import format_size, DiskInfo, PartitionInfo
 from typing import Optional, Callable, List, Dict, Tuple
 
 
@@ -182,24 +182,18 @@ class DiskMapCanvas(tk.Canvas):
         self.on_select = on_select
         self.disks: List[DiskInfo] = []
         self.partitions: Dict[int, List[PartitionInfo]] = {}
-        self.unallocated: Dict[int, List[Tuple[int, int]]] = {}
         self._selected: Optional[Tuple[int, int]] = None
         self._hit_map: List[Tuple[int, int, int, int, int, int]] = []
         self.bind("<Button-1>", self._on_click)
         self.bind("<Configure>", lambda e: self.redraw())
 
-    def set_data(self, disks, partitions, unallocated=None):
+    def set_data(self, disks, partitions):
         self.disks = disks
         self.partitions = partitions
-        self.unallocated = unallocated or {}
         self.redraw()
 
     def select(self, disk_number: int, partition_number: int):
         self._selected = (disk_number, partition_number)
-        self.redraw()
-
-    def clear_selection(self):
-        self._selected = None
         self.redraw()
 
     def redraw(self):

@@ -261,6 +261,22 @@ class VirtualDisk(unittest.TestCase):
         self.assertEqual(digest(f"{new}:\\file.bin"), before)
         self.ok(self.m.check_filesystem(part))
 
+    def test_create_uses_the_largest_gap(self):
+        first = self.create(size=80 * MB, label="A")
+        self.create(size=30 * MB, label="B")
+        self.ok(self.m.delete_partition(self.part(first.drive_letter)))
+        disk = self.disk()
+        gaps = [size for _, size in self.m.get_unallocated_regions(self.number)]
+        largest = self.m.largest_gap(self.number)
+        self.assertEqual(len(gaps), 2)
+        self.refused(self.m.create_partition(disk, sum(gaps) // MB * MB, self.letter()))
+        for size in (largest // MB * MB, None):  # the biggest number the dialog allows, then "use maximum"
+            letter = self.letter()
+            self.ok(self.m.create_partition(self.disk(), size, letter))
+            part = self.part(letter)
+            self.assertLess(abs(part.size - largest), 2 * MB)
+            self.ok(self.m.delete_partition(part))
+
     def test_formats_flags_and_delete(self):
         keep = self.create(size=100 * MB, label="KEEP")
         path, before = self.write(keep)
