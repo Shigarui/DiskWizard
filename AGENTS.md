@@ -6,7 +6,7 @@
   `tests/test_diskwizard.py`.
 
 <!-- shared-rules:start -->
-## Shared rules for every AI agent (v7, 2026-12-25)
+## Shared rules for every AI agent (v8, 2026-12-25)
 Source: `Biggby\Agent Rules\RULES.md` (edit there, then run its sync; never edit this block in place). A project
 section below overrides this block only under a heading "Project override" that says why.
 
@@ -18,7 +18,7 @@ section below overrides this block only under a heading "Project override" that 
 | Force-push, rewrite history, delete branches or tags | **no** (ask first) | **no** |
 | New dependency | yes, note why in HANDOFF.md | yes, same note; the Reviewer flags it |
 | Paid API calls (company card: Claude API, OpenAI, paid Gemini) | ask first, with an estimate | only via Vreach's approval queue (auto only for Haiku ≤ $0.05) |
-| Publish, release, store upload, send a message, merge a PR, create accounts/repos | ask first, except releases on private repos (3.7) | **no** |
+| Publish, release, store upload, send a message, merge a PR, create accounts/repos | ask first, except releases on private repos (3.7) | **no**, except releases on private repos (3.7) |
 | Edit `~/.claude*/settings.json`, install plugins, change security settings | **no**: tell Grayson the exact steps | **no** |
 | Restart apps or servers | yes, except MeetingRec while it may be recording | Vreach's own restart only |
 | Work outside this project folder | only what the task needs, and say so | **no** |
@@ -44,7 +44,7 @@ section below overrides this block only under a heading "Project override" that 
    every other chat in every tool, short tests first. On ASK (long wait), ask Grayson if an emulator will do; unattended,
    keep calling `wait ID` (he answers in Vreach). Use only the device it gives you (`adb -s`); never stop or wipe an
    emulator, or kill an adb server, that you didn't start. In a sandbox, run it outside, like adb.
-7. Private GitHub repos, live session: when a build is finished (tests pass, and no troubleshooting or fixes are still open),
+7. Private GitHub repos, live or unattended: when a build is finished (tests pass, and no troubleshooting or fixes are still open),
    release it without asking. Update README and HANDOFF.md, commit, push, then `gh release create v<version>` on that
    commit, titled `<App> <version>`, with the built file attached and short notes on what changed (repos with several apps:
    `android-v<version>`). First check that `gh repo view --json visibility` says PRIVATE; public repos: ask. Never replace an
