@@ -415,7 +415,11 @@ class LabelDialog(BaseDialog):
             self.label_entry.insert(0, self.partition.file_system_label)
 
     def validate(self):
-        return bool(self.partition.drive_letter)
+        if not self.partition.drive_letter:
+            messagebox.showerror("Error", "Partition has no drive letter. Assign one first.",
+                                 parent=self)
+            return False
+        return True
 
     def apply(self):
         self.result = self.manager.change_label(

@@ -199,8 +199,8 @@ class DiskWizardApp:
         self.root.config(menu=menubar)
 
         self.root.bind("<F5>", lambda e: self._refresh())
-        self.root.bind("<Control-a>", lambda e: self._apply_operations())
-        self.root.bind("<Control-z>", lambda e: self._undo_last())
+        self.root.bind("<Control-a>", self._apply_operations_keybd)
+        self.root.bind("<Control-z>", self._undo_last_keybd)
 
     def _build_toolbar(self):
         toolbar = tk.Frame(self.root, bg=C["bg_panel"], bd=0)
@@ -529,6 +529,9 @@ class DiskWizardApp:
         part = self._get_selected_partition()
         if not part:
             return
+        if not part.drive_letter:
+            messagebox.showinfo("Info", "Partition has no drive letter assigned.")
+            return
         result = self.manager.explore(part.drive_letter)
         if not result.success:
             messagebox.showwarning("Explore", result.message)
@@ -664,6 +667,16 @@ class DiskWizardApp:
         self.root.wait_window(dlg)
         if dlg.result:
             self._show_op_result("Convert FAT>NTFS", dlg.result)
+
+    def _apply_operations_keybd(self, event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            return
+        self._apply_operations()
+
+    def _undo_last_keybd(self, event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            return
+        self._undo_last()
 
     def _toggle_sidebar(self):
         pass

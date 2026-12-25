@@ -25,10 +25,13 @@ def is_admin() -> bool:
 
 
 def elevate():
-    ctypes.windll.shell32.ShellExecuteW(
+    result = ctypes.windll.shell32.ShellExecuteW(
         None, "runas", sys.executable,
         " ".join([f'"{a}"' for a in sys.argv]), None, 1
     )
+    if result <= 32:
+        print("Elevation cancelled or failed.")
+        input("Press Enter to exit...")
     sys.exit()
 
 
@@ -68,6 +71,10 @@ def _run_ps_json(script: str, timeout: int = 120):
     if isinstance(data, dict) and "__error" in data:
         raise RuntimeError(data["__error"])
     return data if isinstance(data, list) else [data]
+
+
+def _ps_escape(s: str) -> str:
+    return s.replace("'", "''")
 
 
 def _run_cmd(args: list, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -210,12 +217,15 @@ class DiskManager:
         self._volumes: Dict[str, dict] = {}
 
     def refresh(self):
-        self._load_disks()
-        self._load_partitions()
-        self._load_volumes()
-        self._correlate()
+        disks = self._fetch_disks()
+        partitions = self._fetch_partitions()
+        volumes = self._fetch_volumes()
+        self._correlate_data(partitions, volumes)
+        self.disks = disks
+        self.partitions = partitions
+        self._volumes = volumes
 
-    def _load_disks(self):
+    def _fetch_disks(self) -> List[DiskInfo]:
         script = """
 Get-Disk | ForEach-Object {
     [PSCustomObject]@{
@@ -239,7 +249,7 @@ Get-Disk | ForEach-Object {
 }
 """
         rows = _run_ps_json(script)
-        self.disks = []
+        disks: List[DiskInfo] = []
         for r in rows:
             ps = str(r.get("PartitionStyle", "Unknown") or "Unknown")
             if ps == "0" or ps == "Unknown":
@@ -248,7 +258,7 @@ Get-Disk | ForEach-Object {
                 ps = "MBR"
             elif ps == "2":
                 ps = "GPT"
-            self.disks.append(DiskInfo(
+            disks.append(DiskInfo(
                 number=int(r.get("Number", 0)),
                 friendly_name=str(r.get("FriendlyName", "") or ""),
                 model=str(r.get("Model", "") or ""),
@@ -266,9 +276,10 @@ Get-Disk | ForEach-Object {
                 physical_sector_size=int(r.get("PhysicalSectorSize", 512) or 512),
                 unique_id=str(r.get("UniqueId", "") or ""),
             ))
-        self.disks.sort(key=lambda d: d.number)
+        disks.sort(key=lambda d: d.number)
+        return disks
 
-    def _load_partitions(self):
+    def _fetch_partitions(self) -> Dict[int, List[PartitionInfo]]:
         script = """
 Get-Partition | ForEach-Object {
     $letter = ""
@@ -297,7 +308,7 @@ Get-Partition | ForEach-Object {
 }
 """
         rows = _run_ps_json(script)
-        self.partitions = {}
+        partitions: Dict[int, List[PartitionInfo]] = {}
         for r in rows:
             dn = int(r.get("DiskNumber", 0))
             p = PartitionInfo(
@@ -317,11 +328,12 @@ Get-Partition | ForEach-Object {
                 guid=str(r.get("Guid", "") or ""),
                 access_paths=list(r.get("AccessPaths", []) or []),
             )
-            self.partitions.setdefault(dn, []).append(p)
-        for parts in self.partitions.values():
+            partitions.setdefault(dn, []).append(p)
+        for parts in partitions.values():
             parts.sort(key=lambda p: p.offset)
+        return partitions
 
-    def _load_volumes(self):
+    def _fetch_volumes(self) -> Dict[str, dict]:
         script = """
 Get-Volume | ForEach-Object {
     $letter = ""
@@ -343,17 +355,19 @@ Get-Volume | ForEach-Object {
 }
 """
         rows = _run_ps_json(script)
-        self._volumes = {}
+        volumes: Dict[str, dict] = {}
         for r in rows:
             letter = str(r.get("DriveLetter", "") or "")
             if letter:
-                self._volumes[letter.upper()] = r
+                volumes[letter.upper()] = r
+        return volumes
 
-    def _correlate(self):
-        for parts in self.partitions.values():
+    def _correlate_data(self, partitions: Dict[int, List[PartitionInfo]],
+                        volumes: Dict[str, dict]):
+        for parts in partitions.values():
             for p in parts:
                 if p.drive_letter:
-                    vol = self._volumes.get(p.drive_letter.upper())
+                    vol = volumes.get(p.drive_letter.upper())
                     if vol:
                         p.file_system = str(vol.get("FileSystem", "") or "")
                         p.file_system_label = str(vol.get("FileSystemLabel", "") or "")
@@ -412,13 +426,13 @@ Get-Volume | ForEach-Object {
         else:
             parts[0] += " -UseMaximumSize"
         if drive_letter:
-            parts[0] += f" -DriveLetter '{drive_letter}'"
+            parts[0] += f" -DriveLetter '{_ps_escape(drive_letter)}'"
         else:
             parts[0] += " -AssignDriveLetter"
         if file_system:
-            fmt = f"Format-Volume -Partition $p -FileSystem {file_system}"
+            fmt = f"Format-Volume -Partition $p -FileSystem {_ps_escape(file_system)}"
             if label:
-                fmt += f" -NewFileSystemLabel '{label}'"
+                fmt += f" -NewFileSystemLabel '{_ps_escape(label)}'"
             fmt += " -Confirm:$false -Force"
             parts.append(fmt)
         script = "\n".join(parts)
@@ -431,9 +445,9 @@ Get-Volume | ForEach-Object {
     def format_volume(self, drive_letter: str, file_system: str = "NTFS",
                       label: str = "", allocation_unit: int = 0,
                       quick: bool = True) -> OperationResult:
-        script = f"Format-Volume -DriveLetter '{drive_letter}' -FileSystem {file_system}"
+        script = f"Format-Volume -DriveLetter '{_ps_escape(drive_letter)}' -FileSystem {_ps_escape(file_system)}"
         if label:
-            script += f" -NewFileSystemLabel '{label}'"
+            script += f" -NewFileSystemLabel '{_ps_escape(label)}'"
         if allocation_unit > 0:
             script += f" -AllocationUnitSize {allocation_unit}"
         if not quick:
@@ -446,10 +460,10 @@ Get-Volume | ForEach-Object {
                          allocation_unit: int = 0, quick: bool = True) -> OperationResult:
         script = (
             f"$p = Get-Partition -DiskNumber {disk_number} -PartitionNumber {partition_number}\n"
-            f"Format-Volume -Partition $p -FileSystem {file_system}"
+            f"Format-Volume -Partition $p -FileSystem {_ps_escape(file_system)}"
         )
         if label:
-            script += f" -NewFileSystemLabel '{label}'"
+            script += f" -NewFileSystemLabel '{_ps_escape(label)}'"
         if allocation_unit > 0:
             script += f" -AllocationUnitSize {allocation_unit}"
         if not quick:
@@ -477,16 +491,16 @@ Get-Volume | ForEach-Object {
 
     def assign_letter(self, disk_number: int, partition_number: int,
                       letter: str) -> OperationResult:
-        script = f"Set-Partition -DiskNumber {disk_number} -PartitionNumber {partition_number} -NewDriveLetter '{letter}'"
+        script = f"Set-Partition -DiskNumber {disk_number} -PartitionNumber {partition_number} -NewDriveLetter '{_ps_escape(letter)}'"
         return self._exec(script, f"Drive letter set to {letter}:")
 
     def remove_letter(self, disk_number: int, partition_number: int,
                       letter: str) -> OperationResult:
-        script = f"Remove-PartitionAccessPath -DiskNumber {disk_number} -PartitionNumber {partition_number} -AccessPath '{letter}:\\' -Confirm:$false"
+        script = f"Remove-PartitionAccessPath -DiskNumber {disk_number} -PartitionNumber {partition_number} -AccessPath '{_ps_escape(letter)}:\\' -Confirm:$false"
         return self._exec(script, f"Drive letter {letter}: removed")
 
     def change_label(self, drive_letter: str, new_label: str) -> OperationResult:
-        script = f"Set-Volume -DriveLetter '{drive_letter}' -NewFileSystemLabel '{new_label}'"
+        script = f"Set-Volume -DriveLetter '{_ps_escape(drive_letter)}' -NewFileSystemLabel '{_ps_escape(new_label)}'"
         return self._exec(script, f"Volume label changed to '{new_label}'")
 
     def set_active(self, disk_number: int, partition_number: int) -> OperationResult:
@@ -524,9 +538,9 @@ Get-Volume | ForEach-Object {
 
     def check_filesystem(self, drive_letter: str, fix: bool = False) -> OperationResult:
         if fix:
-            script = f"Repair-Volume -DriveLetter '{drive_letter}' -OfflineScanAndFix"
+            script = f"Repair-Volume -DriveLetter '{_ps_escape(drive_letter)}' -OfflineScanAndFix"
         else:
-            script = f"Repair-Volume -DriveLetter '{drive_letter}' -Scan"
+            script = f"Repair-Volume -DriveLetter '{_ps_escape(drive_letter)}' -Scan"
         return self._exec(script, "File system check completed")
 
     def initialize_disk(self, disk_number: int, style: str = "GPT") -> OperationResult:
@@ -553,8 +567,14 @@ Get-Volume | ForEach-Object {
     def wipe_disk(self, disk_number: int) -> OperationResult:
         return self.clear_disk(disk_number)
 
-    def explore(self, drive_letter: str):
-        os.startfile(f"{drive_letter}:\\")
+    def explore(self, drive_letter: str) -> OperationResult:
+        if not drive_letter:
+            return OperationResult(False, "No drive letter assigned")
+        try:
+            os.startfile(f"{drive_letter}:\\")
+            return OperationResult(True, f"Opened {drive_letter}:\\")
+        except OSError as e:
+            return OperationResult(False, str(e))
 
     def surface_test(self, disk_number: int,
                      callback: Optional[Callable[[int, int, int], None]] = None) -> OperationResult:
@@ -569,6 +589,7 @@ Get-Volume | ForEach-Object {
         bad_sectors = 0
         tested = 0
 
+        handle = None
         try:
             handle = ctypes.windll.kernel32.CreateFileW(
                 f"\\\\.\\PhysicalDrive{disk_number}",
@@ -593,10 +614,11 @@ Get-Volume | ForEach-Object {
                 tested += remaining
                 if callback:
                     callback(tested, total_sectors, bad_sectors)
-
-            ctypes.windll.kernel32.CloseHandle(handle)
         except Exception as e:
             return OperationResult(False, f"Surface test error: {e}")
+        finally:
+            if handle is not None and handle not in (-1, 0xFFFFFFFFFFFFFFFF):
+                ctypes.windll.kernel32.CloseHandle(handle)
 
         msg = f"Surface test complete: {tested} sectors tested, {bad_sectors} bad sectors found"
         return OperationResult(True, msg)
@@ -615,6 +637,8 @@ Get-Volume | ForEach-Object {
         chunk_sectors = 1024
         chunk_bytes = chunk_sectors * sector_size
 
+        h_src = None
+        h_tgt = None
         try:
             h_src = ctypes.windll.kernel32.CreateFileW(
                 f"\\\\.\\PhysicalDrive{source_disk}",
@@ -644,11 +668,13 @@ Get-Volume | ForEach-Object {
                 copied += remaining
                 if callback:
                     callback(copied, total_sectors)
-
-            ctypes.windll.kernel32.CloseHandle(h_src)
-            ctypes.windll.kernel32.CloseHandle(h_tgt)
         except Exception as e:
             return OperationResult(False, f"Clone error: {e}")
+        finally:
+            if h_src is not None and h_src not in (-1, 0xFFFFFFFFFFFFFFFF):
+                ctypes.windll.kernel32.CloseHandle(h_src)
+            if h_tgt is not None and h_tgt not in (-1, 0xFFFFFFFFFFFFFFFF):
+                ctypes.windll.kernel32.CloseHandle(h_tgt)
 
         return OperationResult(True, f"Disk cloned: {copied} sectors copied")
 
