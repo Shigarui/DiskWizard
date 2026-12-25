@@ -4,8 +4,9 @@ Neon glass cyber theme.
 """
 
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
-from backend import format_size, DiskInfo, PartitionInfo, GPT_TYPES
+from backend import format_size, DiskInfo, PartitionInfo
 from typing import Optional, Callable, List, Dict, Tuple
 
 
@@ -60,6 +61,10 @@ COLORS = {
     "glass_highlight": "#4A4A85",
     "glass_dim":       "#252548",
 }
+
+
+# Gaps up to this size are alignment, not usable space.
+SMALLEST_GAP = 1 << 20
 
 
 def partition_color(p: PartitionInfo) -> str:
@@ -125,6 +130,43 @@ def draw_glass_corner(canvas, cx=0, cy=0, size=50, direction="tl"):
                               fill=G["glass_spot"], outline="", tags="glass")
 
 
+def disk_segments(disk: DiskInfo, parts: List[PartitionInfo]) -> List[Tuple[int, Optional[PartitionInfo]]]:
+    """(size, partition) in disk order. None is free space, shown where it really is."""
+    def holds(outer, inner):
+        return inner is not outer and outer.offset <= inner.offset < outer.offset + outer.size
+
+    # An MBR extended partition is only a box around its logical drives: show those instead.
+    shown = [p for p in parts if not (p.is_extended and any(holds(p, q) for q in parts))]
+    segments, pos = [], 0
+    for p in sorted(shown, key=lambda p: p.offset):
+        if p.offset - pos > SMALLEST_GAP:
+            segments.append((p.offset - pos, None))
+        segments.append((p.size, p))
+        pos = max(pos, p.offset + p.size)
+    if disk.size - pos > SMALLEST_GAP:
+        segments.append((disk.size - pos, None))
+    return segments
+
+
+def segment_widths(sizes: List[int], width: int, smallest: int) -> List[int]:
+    """Share width by size, but give every segment at least `smallest` (or an equal share)."""
+    if not sizes:
+        return []
+    smallest = max(1, min(smallest, width // len(sizes)))
+    small = set()
+    while True:
+        left = width - smallest * len(small)
+        total = sum(size for i, size in enumerate(sizes) if i not in small)
+        more = {i for i, size in enumerate(sizes) if i not in small and size * left < smallest * total}
+        if not more:
+            break
+        small |= more
+    widths = [smallest if i in small else size * left // total if total else smallest
+              for i, size in enumerate(sizes)]
+    widths[widths.index(max(widths))] += max(0, width - sum(widths))  # rounding
+    return widths
+
+
 class DiskMapCanvas(tk.Canvas):
     DISK_HEIGHT = 64
     DISK_PADDING = 14
@@ -140,24 +182,18 @@ class DiskMapCanvas(tk.Canvas):
         self.on_select = on_select
         self.disks: List[DiskInfo] = []
         self.partitions: Dict[int, List[PartitionInfo]] = {}
-        self.unallocated: Dict[int, List[Tuple[int, int]]] = {}
         self._selected: Optional[Tuple[int, int]] = None
         self._hit_map: List[Tuple[int, int, int, int, int, int]] = []
         self.bind("<Button-1>", self._on_click)
         self.bind("<Configure>", lambda e: self.redraw())
 
-    def set_data(self, disks, partitions, unallocated=None):
+    def set_data(self, disks, partitions):
         self.disks = disks
         self.partitions = partitions
-        self.unallocated = unallocated or {}
         self.redraw()
 
     def select(self, disk_number: int, partition_number: int):
         self._selected = (disk_number, partition_number)
-        self.redraw()
-
-    def clear_selection(self):
-        self._selected = None
         self.redraw()
 
     def redraw(self):
@@ -174,14 +210,28 @@ class DiskMapCanvas(tk.Canvas):
         total_h = y + 10
         self.configure(scrollregion=(0, 0, w, total_h))
 
+    def _fit(self, font, width: int, *choices: str) -> str:
+        """The first choice that fits on one line, or the last one cut short."""
+        measure = tkfont.Font(root=self, font=font).measure
+        for text in choices:
+            if measure(text) <= width:
+                return text
+        while text and measure(text + "\u2026") > width:
+            text = text[:-1]
+        return text + "\u2026"
+
     def _draw_disk(self, disk: DiskInfo, y: int, canvas_w: int) -> int:
         lx = 10
         label_text = f"Disk {disk.number}"
+        disk_sel = self._selected == (disk.number, -1)
+        self._hit_map.append((lx, y, lx + self.LABEL_WIDTH - 5, y + self.DISK_HEIGHT, disk.number, -1))
         style_text = disk.partition_style
         size_text = format_size(disk.size)
 
         self.create_rectangle(lx, y, lx + self.LABEL_WIDTH - 5, y + self.DISK_HEIGHT,
-                              fill=COLORS["bg_card"], outline=COLORS["border_glow"], width=1)
+                              fill=COLORS["bg_card"],
+                              outline=COLORS["selected"] if disk_sel else COLORS["border_glow"],
+                              width=2 if disk_sel else 1)
         self.create_text(lx + 10, y + 12, text=label_text, anchor="w",
                          font=("Consolas", 10, "bold"), fill=COLORS["neon_blue"])
         self.create_text(lx + 10, y + 30, text=style_text, anchor="w",
@@ -201,27 +251,15 @@ class DiskMapCanvas(tk.Canvas):
             self.create_text(bar_x + bar_w // 2, y + self.DISK_HEIGHT // 2,
                              text=f"Unallocated ({format_size(disk.size)})",
                              font=("Consolas", 8), fill=COLORS["text_dim"])
+            self._hit_map.append((bar_x, y, bar_x + bar_w, y + self.DISK_HEIGHT, disk.number, -1))
             return y + self.DISK_HEIGHT
 
-        total_size = disk.size if disk.size > 0 else sum(p.size for p in parts)
-        if total_size == 0:
-            return y + self.DISK_HEIGHT
-
-        alloc_sum = sum(p.size for p in parts)
-        unalloc = max(0, disk.size - alloc_sum) if disk.size > alloc_sum else 0
-
-        items = [(p.size, p) for p in parts]
-        if unalloc > 1048576:
-            items.append((unalloc, None))
+        segments = disk_segments(disk, parts)
+        widths = segment_widths([size for size, _ in segments],
+                                bar_w - self.PART_GAP * (len(segments) - 1), self.MIN_PART_WIDTH)
 
         px = bar_x
-        for size, part in items:
-            frac = size / total_size
-            pw = max(self.MIN_PART_WIDTH, int(bar_w * frac) - self.PART_GAP)
-            pw = min(pw, bar_x + bar_w - px)
-            if pw <= 0:
-                continue
-
+        for (size, part), pw in zip(segments, widths):
             is_unalloc = part is None
             is_sel = (not is_unalloc and self._selected
                       and self._selected == (part.disk_number, part.partition_number))
@@ -263,27 +301,23 @@ class DiskMapCanvas(tk.Canvas):
                     sub = f"{format_size(size)} {fs}"
                     tc = COLORS["text_bright"]
 
-                max_chars = max(3, pw // 7)
-                if len(label) > max_chars:
-                    label = label[: max_chars - 1] + "..."
-                if len(sub) > max_chars:
-                    sub = sub[: max_chars - 1] + "..."
-
-                self.create_text(px + pw // 2, y + 18, text=label,
-                                 font=("Consolas", 8, "bold"), fill=tc,
-                                 width=pw - 8)
-                self.create_text(px + pw // 2, y + 36, text=sub,
-                                 font=("Consolas", 7), fill=tc,
-                                 width=pw - 8)
+                name_font, size_font = ("Consolas", 8, "bold"), ("Consolas", 7)
+                self.create_text(px + pw // 2, y + 18, text=self._fit(name_font, pw - 6, label),
+                                 font=name_font, fill=tc)
+                # Narrow boxes drop the file system, then the decimals, before cutting anything off.
+                exact = format_size(size)
+                number, _, unit = exact.partition(" ")
+                rounded = f"{float(number):.0f} {unit}" if unit else exact
+                self.create_text(px + pw // 2, y + 36, text=self._fit(size_font, pw - 6, sub, exact, rounded),
+                                 font=size_font, fill=tc)
 
                 if not is_unalloc and part.usage_pct > 0 and pw > 60:
                     usage_text = f"Used: {part.usage_pct:.0f}%"
                     self.create_text(px + pw // 2, y + 52, text=usage_text,
                                      font=("Consolas", 7), fill=COLORS["neon_cyan"])
 
-            if not is_unalloc:
-                self._hit_map.append((px, y, px + pw, y + self.DISK_HEIGHT,
-                                      part.disk_number, part.partition_number))
+            self._hit_map.append((px, y, px + pw, y + self.DISK_HEIGHT, disk.number,
+                                  -1 if is_unalloc else part.partition_number))
             px += pw + self.PART_GAP
 
         return y + self.DISK_HEIGHT
@@ -328,6 +362,7 @@ class PartitionTable(ttk.Treeview):
                 f"  Disk {disk.number} ({disk.friendly_name}, {disk.partition_style}, {format_size(disk.size)})",
                 "", "", "", "", "", ""
             ), tags=("disk",))
+            self._items[disk_id] = (disk.number, -1)  # -1: the disk itself
             for p in partitions.get(disk.number, []):
                 name = "    "
                 if p.drive_letter:
@@ -375,6 +410,9 @@ class PartitionTable(ttk.Treeview):
                 self.selection_set(iid)
                 self.see(iid)
                 return
+
+    def clear_selection(self):
+        self.selection_set(())
 
     def get_selected(self) -> Optional[Tuple[int, int]]:
         sel = self.selection()
@@ -428,40 +466,3 @@ class ActionPanel(tk.Frame):
         btn.bind("<Leave>", lambda e: btn.configure(bg=bg, fg=COLORS["text_mid"]))
         self._buttons[text] = btn
         return btn
-
-
-class OperationQueue:
-    def __init__(self):
-        self.operations: List[Tuple[str, str, Callable]] = []
-
-    @property
-    def count(self) -> int:
-        return len(self.operations)
-
-    def add(self, name: str, description: str, execute_fn: Callable):
-        self.operations.append((name, description, execute_fn))
-
-    def undo_last(self) -> Optional[str]:
-        if self.operations:
-            name, desc, _ = self.operations.pop()
-            return desc
-        return None
-
-    def discard_all(self):
-        self.operations.clear()
-
-    def apply_all(self, progress_callback: Optional[Callable] = None):
-        from backend import OperationResult
-        results = []
-        for i, (name, desc, fn) in enumerate(self.operations):
-            if progress_callback:
-                progress_callback(i, len(self.operations), desc)
-            try:
-                result = fn()
-            except Exception as e:
-                result = OperationResult(False, str(e))
-            results.append((name, desc, result))
-            if not result.success:
-                break
-        self.operations.clear()
-        return results

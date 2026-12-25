@@ -4,9 +4,11 @@ DiskWizard Dialogs - Neon glass cyber theme.
 
 import tkinter as tk
 from tkinter import ttk, messagebox
-from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, format_size
+from backend import DiskManager, DiskInfo, PartitionInfo, OperationResult, FILE_SYSTEMS, format_size
 from widgets import COLORS, draw_glass_corner
-from typing import Optional, List, Callable
+import threading
+from functools import partial
+from typing import List, Callable
 
 C = COLORS
 BG = C["bg_card"]
@@ -17,10 +19,11 @@ FG_WARN = C["neon_orange"]
 FG_DANGER = C["neon_pink"]
 FONT = ("Consolas", 9)
 FONT_BOLD = ("Consolas", 10, "bold")
-FONT_SM = ("Consolas", 8)
 
 
 class BaseDialog(tk.Toplevel):
+    """OK stores the chosen change in `result` as a function. The app runs it in the background."""
+
     def __init__(self, parent, title: str, width: int = 450, height: int = 350):
         super().__init__(parent)
         self.title(title)
@@ -91,11 +94,11 @@ class BaseDialog(tk.Toplevel):
         ph = self.master.winfo_height()
         px = self.master.winfo_rootx()
         py = self.master.winfo_rooty()
-        w = self.winfo_width()
-        h = self.winfo_height()
+        w = max(self.winfo_width(), self.winfo_reqwidth())
+        h = max(self.winfo_height(), self.winfo_reqheight())  # never cut off a warning or button
         x = px + (pw - w) // 2
         y = py + (ph - h) // 2
-        self.geometry(f"+{x}+{y}")
+        self.geometry(f"{w}x{h}+{x}+{y}")
 
     def add_label(self, text, row=None, **kwargs):
         lbl = tk.Label(self.body_frame, text=text, bg=BG, fg=FG_DIM,
@@ -140,8 +143,8 @@ class FormatDialog(BaseDialog):
                                        sticky="w", pady=(0, 12))
 
         self.add_label("File System:", row=1)
-        self.fs_combo = self.add_combo(["NTFS", "FAT32", "exFAT"], row=1)
-        if self.partition.file_system:
+        self.fs_combo = self.add_combo(list(FILE_SYSTEMS), row=1)
+        if self.partition.file_system in FILE_SYSTEMS:
             self.fs_combo.set(self.partition.file_system)
 
         self.add_label("Volume Label:", row=2)
@@ -169,7 +172,7 @@ class FormatDialog(BaseDialog):
     def validate(self):
         return messagebox.askyesno(
             "Confirm Format",
-            f"Are you sure you want to format {self.partition.display_name}?\n\n"
+            f"Are you sure you want to format {self.partition.description}?\n\n"
             f"File System: {self.fs_combo.get()}\n"
             "All data will be PERMANENTLY LOST!",
             icon="warning", parent=self
@@ -184,23 +187,14 @@ class FormatDialog(BaseDialog):
         }
         alloc = cluster_map.get(cluster_text, 0)
 
-        if self.partition.drive_letter:
-            self.result = self.manager.format_volume(
-                self.partition.drive_letter,
-                self.fs_combo.get(),
-                self.label_entry.get(),
-                alloc,
-                self.quick_var.get(),
-            )
-        else:
-            self.result = self.manager.format_partition(
-                self.partition.disk_number,
-                self.partition.partition_number,
-                self.fs_combo.get(),
-                self.label_entry.get(),
-                alloc,
-                self.quick_var.get(),
-            )
+        self.result = partial(
+            self.manager.format_partition,
+            self.partition,
+            self.fs_combo.get(),
+            self.label_entry.get(),
+            alloc,
+            self.quick_var.get(),
+        )
 
 
 class CreatePartitionDialog(BaseDialog):
@@ -208,8 +202,7 @@ class CreatePartitionDialog(BaseDialog):
         self.disk = disk
         self.manager = manager
         self.available_letters = manager.get_available_letters()
-        unalloc = manager.get_unallocated_regions(disk.number)
-        self.max_size = sum(size for _, size in unalloc) if unalloc else disk.unallocated
+        self.max_size = manager.largest_gap(disk.number)
         super().__init__(parent, "Create Partition", 450, 380)
 
     def build(self):
@@ -219,7 +212,7 @@ class CreatePartitionDialog(BaseDialog):
                  bg=BG, fg=FG_ACCENT, font=FONT_BOLD).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
-        tk.Label(self.body_frame, text=f"Available space: {format_size(self.max_size)}",
+        tk.Label(self.body_frame, text=f"Largest free space: {format_size(self.max_size)}",
                  bg=BG, fg=FG_DIM, font=FONT).grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
@@ -240,7 +233,7 @@ class CreatePartitionDialog(BaseDialog):
         self.letter_combo = self.add_combo(["Auto"] + letters, row=4)
 
         self.add_label("File System:", row=5)
-        self.fs_combo = self.add_combo(["NTFS", "FAT32", "exFAT", "None"], row=5)
+        self.fs_combo = self.add_combo([*FILE_SYSTEMS, "None"], row=5)
 
         self.add_label("Volume Label:", row=6)
         self.label_entry = self.add_entry(row=6)
@@ -263,6 +256,10 @@ class CreatePartitionDialog(BaseDialog):
             except ValueError:
                 messagebox.showerror("Error", "Please enter a valid size in MB.", parent=self)
                 return False
+            if size_mb * 1024 * 1024 > self.max_size:
+                messagebox.showerror("Error", f"The largest free space is {format_size(self.max_size)} "
+                                     f"({self.max_size // (1024 * 1024)} MB).", parent=self)
+                return False
         return True
 
     def apply(self):
@@ -277,19 +274,19 @@ class CreatePartitionDialog(BaseDialog):
         if fs == "None":
             fs = ""
 
-        self.result = self.manager.create_partition(
-            self.disk.number, size_bytes, letter, fs, self.label_entry.get()
+        self.result = partial(
+            self.manager.create_partition,
+            self.disk, size_bytes, letter, fs, self.label_entry.get()
         )
 
 
 class ResizeDialog(BaseDialog):
-    def __init__(self, parent, partition: PartitionInfo, manager: DiskManager):
+    def __init__(self, parent, partition: PartitionInfo, manager: DiskManager,
+                 limits: tuple):
         self.partition = partition
         self.manager = manager
-        self.min_size, self.max_size = manager.get_resize_limits(
-            partition.disk_number, partition.partition_number
-        )
-        super().__init__(parent, "Move/Resize Partition", 480, 320)
+        self.min_size, self.max_size = limits
+        super().__init__(parent, "Resize Partition", 480, 320)
 
     def build(self):
         self.body_frame.columnconfigure(1, weight=1)
@@ -311,15 +308,13 @@ class ResizeDialog(BaseDialog):
         self.size_entry = self.add_entry(row=3)
         self.size_entry.insert(0, str(self.partition.size // (1024 * 1024)))
 
-        if self.max_size > 0:
-            self.add_label("", row=4)
-            self.slider = ttk.Scale(
-                self.body_frame, from_=self.min_size // (1024 * 1024),
-                to=self.max_size // (1024 * 1024),
-                orient="horizontal", command=self._on_slide
-            )
-            self.slider.set(self.partition.size // (1024 * 1024))
-            self.slider.grid(row=5, column=0, columnspan=2, sticky="ew", pady=8, padx=4)
+        self.slider = ttk.Scale(
+            self.body_frame, from_=-(-self.min_size // (1024 * 1024)),
+            to=self.max_size // (1024 * 1024),
+            orient="horizontal", command=self._on_slide
+        )
+        self.slider.set(self.partition.size // (1024 * 1024))
+        self.slider.grid(row=4, column=0, columnspan=2, sticky="ew", pady=8, padx=4)
 
     def _on_slide(self, val):
         self.size_entry.delete(0, "end")
@@ -329,12 +324,12 @@ class ResizeDialog(BaseDialog):
         try:
             size_mb = int(self.size_entry.get())
             size_bytes = size_mb * 1024 * 1024
-            if self.min_size > 0 and size_bytes < self.min_size:
+            if size_bytes < self.min_size:
                 messagebox.showerror("Error",
                                      f"Size cannot be less than {format_size(self.min_size)}",
                                      parent=self)
                 return False
-            if self.max_size > 0 and size_bytes > self.max_size:
+            if size_bytes > self.max_size:
                 messagebox.showerror("Error",
                                      f"Size cannot exceed {format_size(self.max_size)}",
                                      parent=self)
@@ -346,8 +341,9 @@ class ResizeDialog(BaseDialog):
 
     def apply(self):
         size_bytes = int(self.size_entry.get()) * 1024 * 1024
-        self.result = self.manager.resize_partition(
-            self.partition.disk_number, self.partition.partition_number, size_bytes
+        self.result = partial(
+            self.manager.resize_partition,
+            self.partition, size_bytes
         )
 
 
@@ -378,24 +374,12 @@ class ChangeLetterDialog(BaseDialog):
 
     def apply(self):
         choice = self.letter_combo.get()
+        current = self.partition.drive_letter
         if choice == "Remove Letter":
-            if self.partition.drive_letter:
-                self.result = self.manager.remove_letter(
-                    self.partition.disk_number, self.partition.partition_number,
-                    self.partition.drive_letter
-                )
-            else:
-                self.result = OperationResult(True, "No letter to remove")
-        else:
-            new_letter = choice.replace(":", "")
-            if self.partition.drive_letter:
-                self.manager.remove_letter(
-                    self.partition.disk_number, self.partition.partition_number,
-                    self.partition.drive_letter
-                )
-            self.result = self.manager.assign_letter(
-                self.partition.disk_number, self.partition.partition_number, new_letter
-            )
+            if current:
+                self.result = partial(self.manager.remove_letter, self.partition)
+        elif choice != f"{current}:":
+            self.result = partial(self.manager.assign_letter, self.partition, choice.replace(":", ""))
 
 
 class LabelDialog(BaseDialog):
@@ -414,16 +398,10 @@ class LabelDialog(BaseDialog):
         if self.partition.file_system_label:
             self.label_entry.insert(0, self.partition.file_system_label)
 
-    def validate(self):
-        if not self.partition.drive_letter:
-            messagebox.showerror("Error", "Partition has no drive letter. Assign one first.",
-                                 parent=self)
-            return False
-        return True
-
     def apply(self):
-        self.result = self.manager.change_label(
-            self.partition.drive_letter, self.label_entry.get()
+        self.result = partial(
+            self.manager.change_label,
+            self.partition, self.label_entry.get()
         )
 
 
@@ -568,7 +546,7 @@ class InitializeDiskDialog(BaseDialog):
                        font=FONT).pack(anchor="w", padx=20)
 
     def apply(self):
-        self.result = self.manager.initialize_disk(self.disk.number, self.style_var.get())
+        self.result = partial(self.manager.initialize_disk, self.disk, self.style_var.get())
 
 
 class CloneDiskDialog(BaseDialog):
@@ -621,16 +599,21 @@ class CloneDiskDialog(BaseDialog):
 
 
 class SurfaceTestDialog(tk.Toplevel):
-    def __init__(self, parent, disk: DiskInfo, manager: DiskManager):
+    def __init__(self, parent, disk: DiskInfo, manager: DiskManager,
+                 set_busy: Callable = lambda name: True):
         super().__init__(parent)
+        self.set_busy = set_busy  # stops other commands while the test runs
         self.title(f"Surface Test - Disk {disk.number}")
-        self.geometry("450x250")
+        self.geometry("480x280")
         self.resizable(False, False)
         self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._close)
         self.disk = disk
         self.manager = manager
         self.configure(bg=BG)
         self._running = False
+        self._closing = False
+        self._stop = threading.Event()
 
         glass_tl = tk.Canvas(self, bg=BG, width=60, height=30,
                              highlightthickness=0, bd=0)
@@ -650,8 +633,8 @@ class SurfaceTestDialog(tk.Toplevel):
         self.progress = ttk.Progressbar(self, length=380, mode="determinate")
         self.progress.pack(pady=16)
 
-        self.status_label = tk.Label(self, text="Click START to begin surface test",
-                                     bg=BG, fg=FG, font=FONT)
+        self.status_label = tk.Label(self, text="Reads the whole disk. Nothing is changed.",
+                                     bg=BG, fg=FG, font=FONT, wraplength=440)
         self.status_label.pack()
 
         self.bad_label = tk.Label(self, text="Bad sectors: 0",
@@ -666,46 +649,69 @@ class SurfaceTestDialog(tk.Toplevel):
                                    relief="flat", bd=0, padx=16, pady=4,
                                    cursor="hand2")
         self.start_btn.pack(side="left", padx=8)
-        tk.Button(btn_frame, text="CLOSE", command=self.destroy,
+        tk.Button(btn_frame, text="CLOSE", command=self._close,
                   bg=C["bg_elevated"], fg=FG_DIM, font=FONT,
                   relief="flat", bd=0, padx=16, pady=4,
                   cursor="hand2").pack(side="left", padx=8)
 
     def _start(self):
         if self._running:
+            self._stop.set()
+            self.status_label.configure(text="Stopping...")
+            return
+        if not self.set_busy(f"Surface test of Disk {self.disk.number}"):
             return
         self._running = True
-        self.start_btn.configure(state="disabled")
-        self._total = 0
-        self._tested = 0
-        self._bad = 0
-
-        import threading
-        t = threading.Thread(target=self._run_test, daemon=True)
-        t.start()
+        self._stop.clear()
+        self._progress = (0, 0, 0)
+        self._result = None
+        self.progress["value"] = 0
+        self.bad_label.configure(text="Bad sectors: 0", fg=C["neon_cyan"])
+        self.status_label.configure(text="Starting...", fg=FG)
+        self.start_btn.configure(text="STOP")
+        threading.Thread(target=self._run_test, daemon=True).start()
         self._poll()
 
     def _run_test(self):
-        self.manager.surface_test(self.disk.number, callback=self._update)
-        self._running = False
+        try:
+            result = self.manager.surface_test(self.disk, callback=self._update, stop=self._stop)
+        except Exception as e:
+            result = OperationResult(False, f"The test could not finish: {e}")
+        self._result = result
 
-    def _update(self, tested, total, bad):
-        self._tested = tested
-        self._total = total
-        self._bad = bad
+    def _update(self, *progress):
+        self._progress = progress
 
     def _poll(self):
-        if self._total > 0:
-            pct = (self._tested / self._total) * 100
+        result = self._result  # read first, so the numbers below are final when it is set
+        tested, total, bad = self._progress
+        if total:
+            pct = tested * 100 / total
             self.progress["value"] = pct
-            self.status_label.configure(text=f"Testing: {pct:.1f}% ({self._tested:,} / {self._total:,} sectors)")
-            self.bad_label.configure(text=f"Bad sectors: {self._bad:,}")
-
-        if self._running:
+            self.bad_label.configure(text=f"Bad sectors: {bad:,}", fg=FG_DANGER if bad else C["neon_cyan"])
+            if not self._stop.is_set():
+                self.status_label.configure(text=f"Testing: {pct:.1f}% ({tested:,} / {total:,} sectors)")
+        if result is None:
             self.after(200, self._poll)
+            return
+        self._running = False
+        self.set_busy(None)
+        if self._closing:
+            self.destroy()
+            return
+        self.start_btn.configure(text="START")
+        healthy = result.success and result.output == "0"
+        self.status_label.configure(text=result.message, fg=C["neon_cyan"] if healthy else FG_DANGER)
+        if not total:
+            self.bad_label.configure(text="")
+
+    def _close(self):
+        if self._running:
+            self._closing = True
+            self._stop.set()
+            self.status_label.configure(text="Stopping...")
         else:
-            self.start_btn.configure(state="normal")
-            self.status_label.configure(text="Test complete!", fg=C["neon_cyan"])
+            self.destroy()
 
 
 class CheckFileSystemDialog(BaseDialog):
@@ -730,8 +736,9 @@ class CheckFileSystemDialog(BaseDialog):
                        font=FONT).pack(anchor="w", padx=20)
 
     def apply(self):
-        self.result = self.manager.check_filesystem(
-            self.partition.drive_letter, fix=self.fix_var.get()
+        self.result = partial(
+            self.manager.check_filesystem,
+            self.partition, fix=self.fix_var.get()
         )
 
 
@@ -746,7 +753,7 @@ class ConvertFatToNtfsDialog(BaseDialog):
                  text=f"Convert {self.partition.drive_letter}: from FAT32 to NTFS",
                  bg=BG, fg=FG_ACCENT, font=FONT_BOLD).pack(pady=(0, 8))
         tk.Label(self.body_frame,
-                 text="This operation preserves all existing files.\n"
+                 text="Your files are kept, but back up anything important first.\n"
                       "The conversion is one-way (NTFS cannot be converted back to FAT32\n"
                       "without reformatting).",
                  bg=BG, fg=FG, font=FONT, justify="left",
@@ -759,19 +766,20 @@ class ConvertFatToNtfsDialog(BaseDialog):
         return messagebox.askyesno(
             "Confirm Conversion",
             f"Convert {self.partition.drive_letter}: from FAT32 to NTFS?\n\n"
-            "Files will be preserved. This cannot be reversed.",
+            "Back up important files first. This cannot be reversed, and must not be "
+            "interrupted: don't unplug the drive until it finishes.",
             parent=self,
         )
 
     def apply(self):
-        self.result = self.manager.convert_fat_to_ntfs(self.partition.drive_letter)
+        self.result = partial(self.manager.convert_fat_to_ntfs, self.partition)
 
 
 class WipeDiskDialog(BaseDialog):
     def __init__(self, parent, disk: DiskInfo, manager: DiskManager):
         self.disk = disk
         self.manager = manager
-        super().__init__(parent, "Wipe Disk", 420, 250)
+        super().__init__(parent, "Wipe Disk", 480, 330)
 
     def build(self):
         tk.Label(self.body_frame,
@@ -781,21 +789,31 @@ class WipeDiskDialog(BaseDialog):
                  text=f"{self.disk.display_name}",
                  bg=BG, fg=FG_DIM, font=FONT).pack()
         tk.Label(self.body_frame,
-                 text="EXTREME WARNING\n\n"
-                      "This will PERMANENTLY DESTROY all data,\n"
-                      "all partitions, and all file systems on this disk.\n\n"
-                      "THIS CANNOT BE UNDONE!",
+                 text="Everything on this disk will be lost.\nTHIS CANNOT BE UNDONE!",
                  bg=BG, fg=FG_DANGER, font=("Consolas", 10, "bold"),
-                 justify="center").pack(pady=16)
+                 justify="center").pack(pady=12)
+
+        self.erase_var = tk.BooleanVar(value=True)
+        for text, value in (("Erase everything: overwrites the whole disk, can take hours", True),
+                            ("Only remove the partitions: quick, files can be recovered", False)):
+            tk.Radiobutton(self.body_frame, text=text, variable=self.erase_var, value=value,
+                           bg=BG, fg=FG, selectcolor=C["bg_input"], activebackground=BG,
+                           activeforeground=FG_ACCENT, font=FONT).pack(anchor="w")
+        tk.Label(self.body_frame,
+                 text="On an SSD, overwriting can miss some old data. Use the maker's secure erase "
+                      "tool before selling or giving one away.",
+                 bg=BG, fg=FG_WARN, font=FONT, justify="left", wraplength=440).pack(anchor="w", pady=(8, 0))
 
     def validate(self):
+        what = ("Every sector will be overwritten." if self.erase_var.get() else
+                "Partitions will be removed. The files can still be recovered with special tools.")
         return messagebox.askyesno(
             "FINAL WARNING",
             f"Are you ABSOLUTELY SURE you want to wipe Disk {self.disk.number}?\n\n"
             f"{self.disk.display_name}\n\n"
-            "ALL DATA WILL BE PERMANENTLY DESTROYED!",
+            f"{what}\n\nThis cannot be undone!",
             icon="warning", parent=self,
         )
 
     def apply(self):
-        self.result = self.manager.wipe_disk(self.disk.number)
+        self.result = partial(self.manager.wipe_disk, self.disk, self.erase_var.get())
